@@ -57,6 +57,8 @@ import eu.kanade.tachiyomi.util.lang.convertEpochMillisZone
 import eu.kanade.tachiyomi.util.system.openInBrowser
 import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.collections.immutable.ImmutableList
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -679,6 +681,8 @@ data class TrackerSearchScreen(
         private val tracker: Tracker,
     ) : StateScreenModel<Model.State>(State()) {
 
+        private var searchJob: Job? = null
+
         init {
             // Run search on first launch
             if (initialQuery.isNotBlank()) {
@@ -687,7 +691,8 @@ data class TrackerSearchScreen(
         }
 
         fun trackingSearch(query: String) {
-            screenModelScope.launch {
+            searchJob?.cancel()
+            searchJob = screenModelScope.launch {
                 // To show loading state
                 mutableState.update { it.copy(queryResult = null, selected = null) }
 
@@ -695,6 +700,8 @@ data class TrackerSearchScreen(
                     try {
                         val results = tracker.search(query)
                         Result.success(results)
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Throwable) {
                         Result.failure(e)
                     }

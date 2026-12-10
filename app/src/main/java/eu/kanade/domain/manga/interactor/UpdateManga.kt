@@ -102,8 +102,14 @@ class UpdateManga(
         )
     }
 
-    suspend fun awaitUpdateLastUpdate(mangaId: Long): Boolean {
-        return mangaRepository.update(MangaUpdate(id = mangaId, lastUpdate = Instant.now().toEpochMilli()))
+    suspend fun awaitUpdateFetchIntervalAndLastUpdate(
+        manga: Manga,
+        dateTime: ZonedDateTime,
+        window: Pair<Long, Long>,
+    ): Boolean {
+        return mangaRepository.update(
+            fetchInterval.toMangaUpdate(manga, dateTime, window).copy(lastUpdate = Instant.now().toEpochMilli()),
+        )
     }
 
     suspend fun awaitUpdateCoverLastModified(mangaId: Long): Boolean {

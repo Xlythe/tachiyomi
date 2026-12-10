@@ -206,10 +206,7 @@ class SyncChaptersWithSource(
             it.url in reAddedUrls || it.scanlator in excludedScanlators
         }
         val forPrediction = if (newReleases.isEmpty()) manga else manga.copy(lastUpdate = nowMillis, nextUpdate = 0)
-        updateManga.awaitUpdateFetchInterval(forPrediction, now, fetchWindow)
-
-        // last_update represents the last time the chapter list changed.
-        updateManga.awaitUpdateLastUpdate(manga.id)
+        updateManga.awaitUpdateFetchIntervalAndLastUpdate(forPrediction, now, fetchWindow)
 
         return newReleases
     }
