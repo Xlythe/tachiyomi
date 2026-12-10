@@ -2,6 +2,7 @@
 agp_version = "8.13.1"
 lifecycle_version = "2.10.0"
 paging_version = "3.3.6"
+sqlite = "2.6.2"
 
 [libraries]
 gradle = { module = "com.android.tools.build:gradle", version.ref = "agp_version" }
@@ -20,6 +21,8 @@ localbroadcastmanager = "androidx.localbroadcastmanager:localbroadcastmanager:1.
 lifecycle-common = { module = "androidx.lifecycle:lifecycle-common", version.ref = "lifecycle_version" }
 lifecycle-process = { module = "androidx.lifecycle:lifecycle-process", version.ref = "lifecycle_version" }
 lifecycle-runtimektx = { module = "androidx.lifecycle:lifecycle-runtime-ktx", version.ref = "lifecycle_version" }
+
+sqlite-bundled = { module = "androidx.sqlite:sqlite-bundled", version.ref = "sqlite" }
 
 workmanager = "androidx.work:work-runtime:2.11.0"
 
