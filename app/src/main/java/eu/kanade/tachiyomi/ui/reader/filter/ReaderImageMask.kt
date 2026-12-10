@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
 import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.Rect
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
@@ -124,16 +125,31 @@ internal class ReaderImageMask(
 
     fun signature(top: Int = 0, bottom: Int = height): ReaderImageSignature {
         val rows = ReaderImageSignature.rowsFor(width, bottom - top)
-        require(rows <= 4096) { "Image too long for similarity matching" }
-        val small = Bitmap.createBitmap(48, rows, Bitmap.Config.ARGB_8888)
+        // Pool subpixel samples before comparison so encoder and page-split rounding is less
+        // likely to move a line of text into a different signature cell.
+        val factor = if (rows <= 1024) 4 else 2
+        val sampled = Bitmap.createBitmap(48 * factor, rows * factor, Bitmap.Config.ARGB_8888)
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        var half: Bitmap? = null
+        var small: Bitmap? = null
         try {
-            val canvas = Canvas(small)
-            canvas.scale(48f / width, rows.toFloat() / (bottom - top))
-            strips(top, bottom) { bitmap, row -> canvas.drawBitmap(bitmap, 0f, (row - top).toFloat(), null) }
+            val canvas = Canvas(sampled)
+            canvas.scale(sampled.width.toFloat() / width, sampled.height.toFloat() / (bottom - top))
+            strips(top, bottom) { bitmap, row -> canvas.drawBitmap(bitmap, 0f, (row - top).toFloat(), paint) }
+            val intermediate = if (factor == 4) {
+                Bitmap.createScaledBitmap(sampled, 96, rows * 2, true).also { half = it }
+            } else {
+                sampled
+            }
+            val signature = Bitmap.createScaledBitmap(intermediate, 48, rows, true).also { small = it }
             val pixels = IntArray(48 * rows)
-            small.getPixels(pixels, 0, 48, 0, 0, 48, rows)
+            signature.getPixels(pixels, 0, 48, 0, 0, 48, rows)
             return ReaderImageSignature(pixels)
-        } finally { small.recycle() }
+        } finally {
+            small?.recycle()
+            half?.recycle()
+            sampled.recycle()
+        }
     }
 
     /** Only bounded thin edge regions use this resolution; the legacy48 signature is unchanged. */
@@ -204,8 +220,8 @@ internal class ReaderImageMask(
         }
     }
 
-    /** Optional local interpolation, not recovery of the unknown pixels under an overlay. */
-    fun renderWatermark(area: Rect): ByteArray {
+    /** Reconstruct the selection from the surrounding pixels in both directions. */
+    fun renderWatermark(area: Rect, legacy: Boolean = false): ByteArray {
         require(width.toLong() * height <= 40_000_000) { "Image too large to filter safely" }
         require(area.left > 0 && area.top >= 0 && area.right < width && area.bottom <= height)
         require(area.width() > 1 && area.height() > 1 && area.width().toLong() * area.height() <= 1_000_000)
@@ -213,26 +229,52 @@ internal class ReaderImageMask(
         try {
             val canvas = Canvas(result)
             strips(0, height) { bitmap, row -> canvas.drawBitmap(bitmap, 0f, row.toFloat(), null) }
+            val margin = (minOf(area.width(), area.height()) / 8).coerceIn(2, 32)
+            val patch = Rect(
+                (area.left - margin).coerceAtLeast(0),
+                (area.top - margin).coerceAtLeast(0),
+                (area.right + margin).coerceAtMost(width),
+                (area.bottom + margin).coerceAtMost(height),
+            )
+            val pixels = IntArray(patch.width() * patch.height())
+            result.getPixels(pixels, 0, patch.width(), patch.left, patch.top, patch.width(), patch.height())
+            val missing = BooleanArray(pixels.size)
             val cx = (area.left + area.right - 1) / 2f
             val cy = (area.top + area.bottom - 1) / 2f
             val rx = area.width() / 2f
             val ry = area.height() / 2f
+            val starts = IntArray(area.height())
+            val ends = IntArray(area.height())
             for (y in area.top until area.bottom) {
                 val dy = (y - cy) / ry
                 val span = rx * sqrt((1f - dy * dy).coerceAtLeast(0f))
-                val left = ceil(cx - span).toInt().coerceAtLeast(area.left)
-                val right = floor(cx + span).toInt().coerceAtMost(area.right - 1)
-                val a = result.getPixel(left - 1, y)
-                val b = result.getPixel(right + 1, y)
-                for (x in left..right) {
-                    val t = (x - left + 1f) / (right - left + 2f)
-                    var colour = 0
-                    for (shift in 0..24 step 8) {
-                        val v = ((a ushr shift) and 255) * (1 - t) + ((b ushr shift) and 255) * t
-                        colour = colour or (v.roundToInt() shl shift)
+                val first = ceil(cx - span).toInt().coerceAtLeast(area.left) - patch.left
+                val last = floor(cx + span).toInt().coerceAtMost(area.right - 1) - patch.left
+                starts[y - area.top] = first
+                ends[y - area.top] = last
+                val row = (y - patch.top) * patch.width()
+                if (first <= last) missing.fill(true, row + first, row + last + 1)
+            }
+            if (!legacy) ReaderWatermarkFill.fill(pixels, missing, patch.width(), patch.height())
+            for (y in area.top until area.bottom) {
+                val row = (y - patch.top) * patch.width()
+                val first = starts[y - area.top]
+                val last = ends[y - area.top]
+                if (first > last) continue
+                if (legacy) {
+                    val a = pixels[row + first - 1]
+                    val b = pixels[row + last + 1]
+                    for (x in first..last) {
+                        val t = (x - first + 1f) / (last - first + 2f)
+                        var colour = 0
+                        for (shift in 0..24 step 8) {
+                            val value = ((a ushr shift) and 255) * (1 - t) + ((b ushr shift) and 255) * t
+                            colour = colour or (value.roundToInt() shl shift)
+                        }
+                        pixels[row + x] = colour
                     }
-                    result.setPixel(x, y, colour)
                 }
+                result.setPixels(pixels, row + first, patch.width(), patch.left + first, y, last - first + 1, 1)
             }
             return ByteArrayOutputStream().use {
                 check(result.compress(Bitmap.CompressFormat.PNG, 100, it))

@@ -12,10 +12,12 @@ kotlin {
         main {
             kotlin.srcDir("../../app/src/main/java")
             kotlin.include("eu/kanade/tachiyomi/ui/reader/filter/ReaderImageAnalysis.kt")
+            kotlin.include("eu/kanade/tachiyomi/ui/reader/filter/ReaderWatermarkFill.kt")
         }
         test {
             kotlin.srcDir("../../app/src/test/java")
             kotlin.include("eu/kanade/tachiyomi/ui/reader/filter/ReaderImageAnalysisTest.kt")
+            kotlin.include("eu/kanade/tachiyomi/ui/reader/filter/ReaderWatermarkFillTest.kt")
         }
     }
 }

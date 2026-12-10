@@ -1,0 +1,15 @@
+# Reader spam rules from the Fold
+
+The Pixel Fold's saved reader-rule ledger contained 609 reports across 302 chapters. The original files matched their recorded SHA-256 digests. The bundled manifest contains 310 whole-page hides, 295 crops, and four watermark selections. Each entry records its series, chapter, reader page, processing stage, and extension version where available.
+
+The digest identifies the bytes received by the reader after extension processing. When the image URL was unavailable in the download, use the chapter URL, its reader page number, and the extension version to locate the original. Keep the original image with the private export. The manifest uses source locations with URL credentials, query strings, and fragments removed.
+
+An exact whole-page hide requires a digest lookup. Exact crops and watermark renders use the existing background download precheck and persistent result cache. An explicit local rule or a chapter keep override can supersede a bundled decision. The learned matcher verifies the colour of a complete band before applying it. It also checks a report at a clear interior seam and a whole page that lies inside an earlier reported band. Short page-edge fragments still need at least 12 normalized rows with enough detail to verify a match.
+
+To review later reports against earlier ones, first export the original images with `tools/export_reader_image_rules.py`. Then run `python tools/audit_reader_spam_repeats.py <export-directory> <output.json>` with Pillow and NumPy. The audit compares marked bands by report time and chapter. Candidate similarities give a starting point for reviewing seams and edited panels. An earlier report containing only a fragment establishes evidence for that fragment.
+
+The visual audit compared 567 bands with enough detail for comparison. It identified 198 later reports related to earlier reports from another chapter of the same series, including 94 with a possible fragment relationship. It also found 38 later reports related to a report on a different series. These counts describe the offline visual comparison. The packaged exact rules cover the original hashes regardless of visual comparability.
+
+To rebuild the packaged data from the reviewed records, run `python tools/build_reviewed_reader_spam.py <export-directory>/rules.json app/src/main/assets/reviewed-reader-spam.json`.
+
+Watermark selections use a coloured outline and a push-pull fill adapted from CameraView's photosphere gap fill. The fill modifies only pixels inside the selected mask. CameraView's interactive MediaPipe model uses a point inside a selected object. The four watermark reports do not establish that the model can isolate transparent marks on chapter art, so Tachiyomi uses the reader's selection for the fill. [CameraView gap fill](https://github.com/Xlythe/CameraView/blob/b7f97cd62bbdd96b7ea66a4b03318458f6777e4d/camera-view/src/main/java/com/xlythe/view/camera/pano/NadirFill.java) [CameraView object selection](https://github.com/Xlythe/CameraView/blob/b7f97cd62bbdd96b7ea66a4b03318458f6777e4d/camera-view/src/main/java/com/xlythe/view/camera/edit/ObjectSelector.java)

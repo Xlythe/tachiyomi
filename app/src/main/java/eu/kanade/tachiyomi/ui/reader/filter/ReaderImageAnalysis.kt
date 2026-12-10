@@ -76,23 +76,88 @@ internal class ReaderImageSignature(val pixels: IntArray, val width: Int = 48) {
             detail >= rows.toLong() * (width - 1) * 3 * 7
     }
 
-    /** Only page edges may match a truncated template; interior guesses are never searched. */
+    /** Match a reported prefix or suffix at a page break with the same row proof as a full match. */
     fun edgeMatches(sample: ReaderImageSignature): List<IntRange> {
+        if (width != sample.width) return emptyList()
         val result = mutableListOf<IntRange>()
-        val minimum = maxOf(12, (sample.height * 0.35f).roundToInt())
-        for (rows in minOf(height, sample.height) downTo minimum) {
-            if (agrees(sample, 0, sample.height - rows, rows)) {
+        for (rows in minOf(height, sample.height) downTo 12) {
+            val start = sample.height - rows
+            if (rowAgrees(sample, 0, start) &&
+                rowAgrees(sample, rows - 1, sample.height - 1) &&
+                agrees(sample, 0, start, rows)
+            ) {
                 result += 0 until rows
                 break
             }
         }
-        for (rows in minOf(height, sample.height) downTo minimum) {
-            if (agrees(sample, height - rows, 0, rows)) {
-                result += height - rows until height
+        for (rows in minOf(height, sample.height) downTo 12) {
+            val start = height - rows
+            if (rowAgrees(sample, start, 0) &&
+                rowAgrees(sample, height - 1, rows - 1) &&
+                agrees(sample, start, 0, rows)
+            ) {
+                result += start until height
                 break
             }
         }
         return result
+    }
+
+    /**
+     * Repartitioning a strip can put a full report inside another page, or put a whole
+     * page inside the report. Require agreement across the entire shorter image.
+     */
+    fun containedMatches(sample: ReaderImageSignature, starts: List<Int>): List<IntRange> {
+        val shorter = if (height < sample.height) this else sample
+        val longer = if (height < sample.height) sample else this
+        if (width != sample.width || shorter.height < 12 || height == sample.height) return emptyList()
+        val probe = shorter.height / 2
+        val matches = mutableListOf<IntRange>()
+        val offsets = if (shorter === this) 0..longer.height - shorter.height else starts
+        for (offset in offsets) {
+            if (offset < 0 || offset > longer.height - shorter.height) continue
+            if (!longer.rowAgrees(shorter, offset + probe, probe)) continue
+            if (!longer.rowAgrees(shorter, offset, 0) ||
+                !longer.rowAgrees(shorter, offset + shorter.height - 1, shorter.height - 1)
+            ) continue
+            if (longer.agrees(shorter, offset, 0, shorter.height)) {
+                matches += if (shorter === this) 0 until height else offset until offset + sample.height
+                if (shorter === this) break
+            }
+        }
+        return matches
+    }
+
+    private fun rowAgrees(other: ReaderImageSignature, row: Int, otherRow: Int): Boolean {
+        var error = 0
+        for (column in 0 until width) {
+            error += colourError(pixels[row * width + column], other.pixels[otherRow * width + column])
+            if (error > width * 3 * 9) return false
+        }
+        return true
+    }
+
+    /** Suppress ringing and chroma noise while retaining the full-page colour layout. */
+    fun smoothed(): ReaderImageSignature {
+        val result = IntArray(pixels.size)
+        for (y in 0 until height) for (x in 0 until width) {
+            val index = y * width + x
+            val center = pixels[index]
+            val left = pixels[if (x > 0) index - 1 else index]
+            val right = pixels[if (x + 1 < width) index + 1 else index]
+            val top = pixels[if (y > 0) index - width else index]
+            val bottom = pixels[if (y + 1 < height) index + width else index]
+            var value = center and (255 shl 24)
+            for (shift in 0..16 step 8) {
+                val smoothed = (
+                    ((center ushr shift) and 255) * 4 + ((left ushr shift) and 255) +
+                        ((right ushr shift) and 255) + ((top ushr shift) and 255) + ((bottom ushr shift) and 255)
+                    ) / 8
+                value = value or (smoothed shl shift)
+            }
+            result[index] = value
+        }
+        return ReaderImageSignature(result, width)
     }
 
     companion object {

@@ -44,6 +44,8 @@ class ReaderImageAnalysisTest {
         assertEquals(listOf(90..119), bottomFragment.edgeMatches(spam))
         val short = ReaderImageSignature(spam.slice(50, 60).pixels + sample(90, 5).pixels)
         assertTrue(short.edgeMatches(spam).isEmpty())
+        val shortWithEvidence = ReaderImageSignature(spam.slice(45, 60).pixels + sample(90, 5).pixels)
+        assertEquals(listOf(0..14), shortWithEvidence.edgeMatches(spam))
     }
 
     @Test
@@ -51,6 +53,19 @@ class ReaderImageAnalysisTest {
         val spam = sample(60)
         val page = ReaderImageSignature(sample(40, 4).pixels + spam.pixels + sample(40, 9).pixels)
         repeat(5) { assertTrue(page.edgeMatches(spam).isEmpty()) }
+    }
+
+    @Test
+    fun repartitionedSpamCanOccupyAnInteriorBandOrAnEntireMiddlePage() {
+        val spam = sample(100)
+        val middle = spam.slice(34, 53)
+        assertTrue(middle.edgeMatches(spam).isEmpty())
+        assertEquals(listOf(0..18), middle.containedMatches(spam, emptyList()))
+
+        val page = ReaderImageSignature(sample(30, 4).pixels + spam.pixels + sample(50, 9).pixels)
+        assertEquals(listOf(30..129), page.containedMatches(spam, listOf(0, 29, 30, 31, 130)))
+        assertTrue(page.containedMatches(middle, listOf(0, 30, 130)).isEmpty())
+        assertTrue(sample(19, 42).containedMatches(spam, emptyList()).isEmpty())
     }
 
     @Test

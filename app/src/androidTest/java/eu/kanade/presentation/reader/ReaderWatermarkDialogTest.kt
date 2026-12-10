@@ -232,7 +232,7 @@ class ReaderWatermarkDialogTest {
             listOf(220, 1800, 380, 2000),
             rule.getJSONArray("watermark").let { a -> (0..3).map { a.getInt(it) } },
         )
-        assertEquals("ellipse-horizontal-interpolation-v1", rule.getString("watermarkMethod"))
+        assertEquals("ellipse-push-pull-v2", rule.getString("watermarkMethod"))
         assertArrayEquals(bytes, ReaderImageRules.original(hash).readBytes())
         compose.runOnIdle { selected.value = ReaderPage(1, stream = { bytes.inputStream() }) }
         awaitMask()

@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.ui.reader.filter
 
 import android.content.Context
+import android.content.res.AssetManager
 import android.graphics.BitmapFactory
 import android.graphics.Rect
 import android.os.Build
@@ -19,6 +20,7 @@ import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /** User-authored rules are independent of sources and never overwrite chapter/download files. */
@@ -45,19 +47,23 @@ object ReaderImageRules {
 
     private lateinit var directory: File
     private lateinit var checkedStore: ReaderCheckedStore
+    private lateinit var assets: AssetManager
+    private val bundled by lazy { ReaderBundledSpam(assets) }
 
     // A lazy template-evidence tier complements the completed-image cache; never eagerly prepare
     // samples on startup/import/save, and never wait for this disk writer on the display path.
     private lateinit var fingerprints: ReaderRuleFingerprintCache
     private data class WholePixels(val probe: Int, val probeHash: String, val pixelsHash: String)
     private val wholePixelEvidenceCache = LinkedHashMap<String, WholePixels>(128, 0.75f, true)
-    internal val matcherVersion = "legacy48-strip64-v4-exactwhole-thin192-v1|${Build.FINGERPRINT}"
+    internal val matcherVersion = "legacy48-strip64-v5-contained|${Build.FINGERPRINT}"
     private data class CheckedSnapshot(
         val revision: Long,
         val rules: List<JSONObject>,
         val proofs: Map<String, String>,
         val corpus: String,
-    )
+    ) {
+        val fingerprintKeys by lazy { rules.filterNot { it.has("watermark") }.map(fingerprints::key).toSet() }
+    }
     private var checkedSnapshotCache: CheckedSnapshot? = null
 
     @Synchronized
@@ -74,7 +80,7 @@ object ReaderImageRules {
                 if (rule.has(field)) effect.put(field, rule.get(field))
             }
             rule.getString("sha256") to hash(effect.toString().toByteArray())
-        }
+        } + (bundled.version to bundled.version)
         val corpus = hash(proofs.toSortedMap().entries.joinToString("\n") { "${it.key}:${it.value}" }.toByteArray())
         return CheckedSnapshot(revision.value, list, proofs, corpus).also { checkedSnapshotCache = it }
     }
@@ -85,6 +91,7 @@ object ReaderImageRules {
         val target = File(context.filesDir, "reader-image-rules")
         if (::directory.isInitialized && directory == target) return
         directory = target.apply { mkdirs() }
+        assets = context.assets
         checkedStore = ReaderCheckedStore(File(context.filesDir, "reader-checked-v1"))
         fingerprints =
             ReaderRuleFingerprintCache(File(context.filesDir, "reader-rule-fingerprints-lazy-v1"), 16L * 1024 * 1024)
@@ -225,11 +232,13 @@ object ReaderImageRules {
                     }
                     if (rule.has("watermark")) {
                         val area = rule.getJSONArray("watermark")
-                        require(
-                            area.length() == 4 &&
-                                rule.getString("watermarkMethod") == "ellipse-horizontal-interpolation-v1",
+                        val method = rule.getString("watermarkMethod")
+                        val legacy = method == "ellipse-horizontal-interpolation-v1"
+                        require(area.length() == 4 && (legacy || method == "ellipse-push-pull-v2"))
+                        image.renderWatermark(
+                            Rect(area.getInt(0), area.getInt(1), area.getInt(2), area.getInt(3)),
+                            legacy = legacy,
                         )
-                        image.renderWatermark(Rect(area.getInt(0), area.getInt(1), area.getInt(2), area.getInt(3)))
                     } else {
                         if (!rule.getBoolean("hide")) {
                             val probe = image.probeOffset(top, bottom)
@@ -329,7 +338,7 @@ object ReaderImageRules {
             put("hide", hide)
             if (watermark != null) {
                 put("watermark", JSONArray(listOf(watermark.left, watermark.top, watermark.right, watermark.bottom)))
-                put("watermarkMethod", "ellipse-horizontal-interpolation-v1")
+                put("watermarkMethod", "ellipse-push-pull-v2")
             }
             put("replacementFile", replacement.name)
             put("createdAt", rules()[hash]?.optLong("createdAt") ?: System.currentTimeMillis())
@@ -396,6 +405,10 @@ object ReaderImageRules {
                     onMatch(rule.optBoolean("hide"))
                     return stream
                 }
+                if (bundled[digest]?.hide == true) {
+                    onMatch(true)
+                    return ReaderBundledSpam.hiddenPage.inputStream()
+                }
                 snapshot = checkedSnapshot()
                 memoryKey = automaticGeneration() + digest
                 val ready = automatic.ready(memoryKey)
@@ -407,7 +420,11 @@ object ReaderImageRules {
             val disk = checkedStore.read(
                 ReaderCheckedStore.Key(digest, snapshot.corpus, matcherVersion),
                 snapshot.proofs,
-            ) ?: listOf("legacy48-strip64-v3-thin192-v1", "legacy48-strip64-v2-complete").firstNotNullOfOrNull { old ->
+            ) ?: listOf(
+                "legacy48-strip64-v4-exactwhole-thin192-v1",
+                "legacy48-strip64-v3-thin192-v1",
+                "legacy48-strip64-v2-complete",
+            ).firstNotNullOfOrNull { old ->
                 retainPreviousPositive(
                     checkedStore.read(
                         ReaderCheckedStore.Key(digest, snapshot.corpus, "$old|${Build.FINGERPRINT}"), snapshot.proofs,
@@ -427,7 +444,9 @@ object ReaderImageRules {
                         return (result.rendered ?: bytes).inputStream()
                     }
                     onMatch(false)
-                    if (snapshot.rules.any { !it.has("watermark") }) automatic.enqueue(memoryKey, bytes)
+                    if (bundled[digest] != null || snapshot.rules.any { !it.has("watermark") }) {
+                        automatic.enqueue(memoryKey, bytes)
+                    }
                     return bytes.inputStream()
                 }
             }
@@ -446,6 +465,7 @@ object ReaderImageRules {
         val digest = hash(bytes)
         val exact = snapshot.rules.firstOrNull { it.getString("sha256") == digest }
         if (exact != null && File(directory, exact.getString("replacementFile")).isFile) return true
+        if (bundled[digest]?.hide == true) return true
         val key = ReaderCheckedStore.Key(digest, snapshot.corpus, matcherVersion)
         checkedStore.read(key, snapshot.proofs)?.takeUnless { it.needsRecheck }?.let { return true }
         val memoryKey = "${snapshot.revision}:$digest"
@@ -458,7 +478,11 @@ object ReaderImageRules {
     }
 
     private fun evaluateChecked(bytes: ByteArray, snapshot: CheckedSnapshot): ReaderCheckedStore.Outcome = try {
-        if (snapshot.rules.none { !it.has("watermark") }) {
+        val digest = hash(bytes)
+        val reviewed = bundled[digest]
+        if (reviewed != null && snapshot.rules.none { it.getString("sha256") == digest }) {
+            ReaderCheckedStore.Outcome.Complete(reviewed.decision(bytes), mapOf(bundled.version to bundled.version))
+        } else if (snapshot.rules.none { !it.has("watermark") }) {
             // No applicable templates does not make a corrupt/truncated download a completed check.
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
@@ -474,7 +498,7 @@ object ReaderImageRules {
                 require(image.canDecodeRegions || image.width.toLong() * image.height <= 4_000_000) {
                     "Optional matching requires bounded decoding"
                 }
-                val exact = snapshot.rules.firstOrNull { it.getString("sha256") == hash(bytes) && !it.has("watermark") }
+                val exact = snapshot.rules.firstOrNull { it.getString("sha256") == digest && !it.has("watermark") }
                 val evaluated = matchingBands(image, exact, snapshot.rules)
                 if (!evaluated.complete) {
                     ReaderCheckedStore.Outcome.Incomplete
@@ -553,10 +577,7 @@ object ReaderImageRules {
     private fun sampleSignature(candidate: JSONObject): ReaderImageSignature? = runCatching {
         val key = candidate.toString()
         synchronized(this) { signatures[key]?.let { return@runCatching it } }
-        val stored = fingerprints.read(candidate)?.signature
-        val sample = stored ?: ReaderImageMask(original(candidate.getString("sha256")).readBytes()).use {
-            it.signature(candidate.getInt("removeTop"), candidate.getInt("removeBottom"))
-        }
+        val sample = fingerprint(candidate).signature
         synchronized(this) {
             if (rules()[candidate.getString("sha256")]?.toString() == key) {
                 signatures[key] = sample
@@ -571,10 +592,8 @@ object ReaderImageRules {
     private fun wholePixelEvidence(candidate: JSONObject): WholePixels? = runCatching {
         val key = fingerprints.key(candidate)
         synchronized(this) { wholePixelEvidenceCache[key]?.let { return it } }
-        val entry = fingerprints.prepare(candidate, original(candidate.getString("sha256")).readBytes())
+        val entry = fingerprint(candidate)
         val result = WholePixels(entry.probe, entry.probeHash, entry.pixelsHash)
-        // Prune only this derived cache, outside the rules monitor and under its own writer lock.
-        fingerprints.prune(snapshot().filterNot { it.has("watermark") }.map(fingerprints::key).toSet())
         synchronized(this) {
             if (rules()[candidate.getString("sha256")]?.toString() == candidate.toString()) {
                 wholePixelEvidenceCache[key] = result
@@ -585,6 +604,13 @@ object ReaderImageRules {
         }
         result
     }.getOrNull()
+
+    private fun fingerprint(candidate: JSONObject): ReaderRuleFingerprintCache.Entry {
+        fingerprints.read(candidate)?.let { return it }
+        val prepared = fingerprints.prepare(candidate, original(candidate.getString("sha256")).readBytes())
+        fingerprints.prune(checkedSnapshot().fingerprintKeys)
+        return prepared
+    }
 
     private fun detailedSample(candidate: JSONObject): ReaderImageSignature? {
         val key = "thin192:" + candidate.toString()
@@ -663,7 +689,12 @@ object ReaderImageRules {
         }
         // Old rules participate without migration: derive signatures from the preserved originals.
         val target = image.signature()
+        val smoothedTarget by lazy { target.smoothed() }
         val edges by lazy { image.contrastEdges().map { (it * image.height).roundToInt() } }
+        val splitStarts by lazy {
+            (ReaderImageSignature.contrastEdges(target.pixels, target.width).flatMap { listOf(it - 1, it, it + 1) } + 0)
+                .distinct()
+        }
         for (candidate in candidates.filter { !it.has("watermark") }) {
             if (matches.any { it.getString("sha256") == candidate.getString("sha256") }) continue
             val bandHeight = candidate.getInt("removeBottom") - candidate.getInt("removeTop")
@@ -699,7 +730,13 @@ object ReaderImageRules {
             val bands = mutableListOf<IntRange>()
             val scale = image.width.toFloat() / candidate.getInt("width")
             val start = (candidate.getInt("removeTop") * scale * target.height / image.height).roundToInt()
-            if (candidate.optString("maskAnchor") == "offset" && target.agrees(sample, start, 0, sample.height)) {
+            if (whole && target.height == sample.height &&
+                abs(image.height - bandHeight * scale) <= maxOf(1f, image.height * 0.005f) &&
+                (target.agrees(sample, 0, 0, sample.height) ||
+                    smoothedTarget.agrees(sample.smoothed(), 0, 0, sample.height))
+            ) {
+                bands += 0 until target.height
+            } else if (anchor == "offset" && target.agrees(sample, start, 0, sample.height)) {
                 bands += start until start + sample.height
             } else {
                 // A full sample can be a standalone spam page or span adjacent page boundaries.
@@ -719,9 +756,32 @@ object ReaderImageRules {
                     ReaderImageSignature.refineBoundary(estimatedBottom, image.height, target.height, edges) ?: continue
                 }
                 if (top >= bottom) continue
+                if (band.count() < (sample.height * 0.35f).roundToInt() &&
+                    !ReaderImageSignature.verifiedRemoval(top, bottom, estimatedTop, estimatedBottom)
+                ) continue
                 matches += JSONObject(candidate.toString()).apply {
                     put("removeTop", top)
                     put("removeBottom", bottom)
+                }
+            }
+            if (matches.none { it.getString("sha256") == candidate.getString("sha256") } &&
+                target.height != sample.height
+            ) {
+                val starts = if (target.height < sample.height) emptyList() else splitStarts
+                for (band in target.containedMatches(sample, starts)) {
+                    val start = (band.first.toFloat() * image.height / target.height).roundToInt()
+                    val end = ((band.last + 1f) * image.height / target.height).roundToInt()
+                    val top = if (start == 0) 0 else {
+                        ReaderImageSignature.refineBoundary(start, image.height, target.height, edges) ?: continue
+                    }
+                    val bottom = if (end == image.height) image.height else {
+                        ReaderImageSignature.refineBoundary(end, image.height, target.height, edges) ?: continue
+                    }
+                    if (!ReaderImageSignature.verifiedRemoval(top, bottom, start, end)) continue
+                    matches += JSONObject(candidate.toString()).apply {
+                        put("removeTop", top)
+                        put("removeBottom", bottom)
+                    }
                 }
             }
         }

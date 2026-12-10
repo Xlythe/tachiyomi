@@ -40,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -678,14 +679,26 @@ private fun ReaderImageMaskDialogContent(
                             if (watermarkMode) {
                                 editor.displayedSelection?.let { area ->
                                     val origin = transform.toViewport(ImagePoint(area.left, area.top))
+                                    val position = Offset(origin.x.toFloat(), origin.y.toFloat())
+                                    val contour = Size(
+                                        ((area.right - area.left) * transform.scale).toFloat(),
+                                        ((area.bottom - area.top) * transform.scale).toFloat(),
+                                    )
                                     drawOval(
-                                        Color.White,
-                                        Offset(origin.x.toFloat(), origin.y.toFloat()),
-                                        Size(
-                                            ((area.right - area.left) * transform.scale).toFloat(),
-                                            ((area.bottom - area.top) * transform.scale).toFloat(),
+                                        Color.Black.copy(alpha = 0.5f),
+                                        position,
+                                        contour,
+                                        style = Stroke(5.dp.toPx()),
+                                    )
+                                    drawOval(
+                                        Brush.linearGradient(
+                                            listOf(Color(0xFF94EAFF), Color.White, Color(0xFFD7B5FF)),
+                                            start = position,
+                                            end = position + Offset(contour.width, contour.height),
                                         ),
-                                        style = Stroke(2.dp.toPx()),
+                                        position,
+                                        contour,
+                                        style = Stroke(2.5.dp.toPx()),
                                     )
                                 }
                             }

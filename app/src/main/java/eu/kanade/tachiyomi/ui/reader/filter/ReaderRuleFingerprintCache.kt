@@ -47,7 +47,7 @@ internal class ReaderRuleFingerprintCache(
 
     fun key(rule: JSONObject): String = ReaderImageRules.hash(
         listOf(
-            "strip64-argb-v1-signature48-v1",
+            "strip64-argb-v1-signature48-pooled-v2",
             provenance,
             rule.getString("sha256"),
             rule.getInt("width"),
