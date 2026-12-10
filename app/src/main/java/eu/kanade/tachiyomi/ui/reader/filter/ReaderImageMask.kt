@@ -241,7 +241,9 @@ internal class ReaderImageMask(
             val sx = patch.width().toDouble() / sample.width
             val sy = patch.height().toDouble() / sample.height
             return ReaderWatermarkSnap.find(
-                pixels, sample.width, sample.height,
+                pixels,
+                sample.width,
+                sample.height,
                 outline.map { ImagePoint((it.x - patch.left) / sx, (it.y - patch.top) / sy) },
             )?.map { ImagePoint(it.x * sx + patch.left, it.y * sy + patch.top) }
         } finally {
@@ -254,9 +256,11 @@ internal class ReaderImageMask(
         require(width.toLong() * height <= 40_000_000) { "Image too large to filter safely" }
         require(area.left > 0 && area.top >= 0 && area.right < width && area.bottom <= height)
         require(area.width() > 1 && area.height() > 1 && area.width().toLong() * area.height() <= 1_000_000)
-        require(outline == null || !legacy && outline.size in 3..256 && outline.all {
-            it.x in (area.left - 0.5)..(area.right + 0.5) && it.y in (area.top - 0.5)..(area.bottom + 0.5)
-        })
+        require(
+            outline == null || !legacy && outline.size in 3..256 && outline.all {
+                it.x in (area.left - 0.5)..(area.right + 0.5) && it.y in (area.top - 0.5)..(area.bottom + 0.5)
+            },
+        )
         val result = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         try {
             val canvas = Canvas(result)

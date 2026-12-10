@@ -21,8 +21,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.clipRect
@@ -35,9 +35,9 @@ import eu.kanade.tachiyomi.ui.reader.filter.ImagePoint
 import eu.kanade.tachiyomi.ui.reader.filter.ReaderImageTransform
 import kotlin.math.PI
 import kotlin.math.atan2
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.exp
-import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -222,7 +222,9 @@ internal fun DrawScope.drawWatermarkLight(
             }
         }
         val fade = if (clear == null) 1f else dim
-        val glow = if (reveal == null) 0.6f else {
+        val glow = if (reveal == null) {
+            0.6f
+        } else {
             val landing = (arrival - 558f) / 170f
             0.6f + 0.4f * exp(-landing * landing)
         }
@@ -260,7 +262,14 @@ internal fun DrawScope.drawWatermarkLight(
         }
     } else if (motion?.phase == ReaderWatermarkLight.Phase.FADE && time < 220f) {
         strokeOfLight(
-            motion.points.map(::project), palette, time * 0.0007f, 4f, 1f, 1f - smooth(time / 220f), blur, live = true,
+            motion.points.map(::project),
+            palette,
+            time * 0.0007f,
+            4f,
+            1f,
+            1f - smooth(time / 220f),
+            blur,
+            live = true,
         )
     }
 }

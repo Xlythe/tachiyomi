@@ -9,7 +9,12 @@ import org.junit.jupiter.api.Test
 class ReaderWatermarkShapeTest {
     private val width = 60
     private val height = 48
-    private val lasso = listOf(ImagePoint(3.0, 3.0), ImagePoint(57.0, 3.0), ImagePoint(57.0, 45.0), ImagePoint(3.0, 45.0))
+    private val lasso = listOf(
+        ImagePoint(3.0, 3.0),
+        ImagePoint(57.0, 3.0),
+        ImagePoint(57.0, 45.0),
+        ImagePoint(3.0, 45.0),
+    )
     private val background = 0xff1e5082.toInt()
     private val mark = 0xff462864.toInt()
 

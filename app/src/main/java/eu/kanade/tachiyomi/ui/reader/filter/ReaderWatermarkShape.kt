@@ -4,7 +4,10 @@ import kotlin.math.abs
 import kotlin.math.ceil
 
 internal fun watermarkBounds(points: List<ImagePoint>) = ImageBounds(
-    points.minOf { it.x }, points.minOf { it.y }, points.maxOf { it.x }, points.maxOf { it.y },
+    points.minOf { it.x },
+    points.minOf { it.y },
+    points.maxOf { it.x },
+    points.maxOf { it.y },
 )
 
 /** Rasterize the freeform outline with an even-odd fill at pixel centers. */
@@ -67,7 +70,10 @@ internal object ReaderWatermarkSnap {
         while (start < end) {
             val p = queue[start++]
             neighbors(p, w, h) { n ->
-                if (!seen[n] && distance(pixels[p], pixels[n]) < threshold && distance(origin[p], pixels[n]) < threshold) {
+                if (!seen[n] &&
+                    distance(pixels[p], pixels[n]) < threshold &&
+                    distance(origin[p], pixels[n]) < threshold
+                ) {
                     seen[n] = true
                     origin[n] = origin[p]
                     queue[end++] = n

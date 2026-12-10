@@ -239,7 +239,9 @@ private fun ReaderImageMaskDialogContent(
                     } catch (_: Exception) {
                         null
                     } ?: return@launch
-                    if (editor.revision != revision || editor.gesturing || editor.closed || !watermarkMode) return@launch
+                    if (editor.revision != revision || editor.gesturing || editor.closed || !watermarkMode) {
+                        return@launch
+                    }
                     val bounds = watermarkBounds(snapped)
                     if (bounds.pixels(sourceWidth, height) != null) updateEditor(editor.select(bounds, snapped), points)
                 }
