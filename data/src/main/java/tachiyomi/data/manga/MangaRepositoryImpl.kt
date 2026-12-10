@@ -3,6 +3,7 @@ package tachiyomi.data.manga
 import kotlinx.coroutines.flow.Flow
 import logcat.LogPriority
 import tachiyomi.core.util.system.logcat
+import tachiyomi.data.Database
 import tachiyomi.data.DatabaseHandler
 import tachiyomi.data.StringListColumnAdapter
 import tachiyomi.data.UpdateStrategyColumnAdapter
@@ -88,31 +89,47 @@ class MangaRepositoryImpl(
         }
     }
 
-    override suspend fun insert(manga: Manga): Long? {
-        return handler.awaitOneOrNullExecutable(inTransaction = true) {
-            mangasQueries.insert(
-                source = manga.source,
-                url = manga.url,
-                artist = manga.artist,
-                author = manga.author,
-                description = manga.description,
-                genre = manga.genre,
-                title = manga.title,
-                status = manga.status,
-                thumbnailUrl = manga.thumbnailUrl,
-                favorite = manga.favorite,
-                lastUpdate = manga.lastUpdate,
-                nextUpdate = manga.nextUpdate,
-                calculateInterval = manga.fetchInterval.toLong(),
-                initialized = manga.initialized,
-                viewerFlags = manga.viewerFlags,
-                chapterFlags = manga.chapterFlags,
-                coverLastModified = manga.coverLastModified,
-                dateAdded = manga.dateAdded,
-                updateStrategy = manga.updateStrategy,
-            )
-            mangasQueries.selectLastInsertedRowId()
+    override suspend fun resolveNetworkManga(manga: List<Manga>): List<Manga> {
+        if (manga.isEmpty()) return emptyList()
+        return handler.await(inTransaction = true) {
+            val existing = mutableMapOf<Pair<Long, String>, Manga>()
+            manga.groupBy { it.source }.forEach { (source, entries) ->
+                entries.map { it.url }.distinct().chunked(500).forEach { urls ->
+                    mangasQueries.getMangaByUrlsAndSource(source, urls, MangaMapper::mapManga)
+                        .executeAsList()
+                        .forEach { existing.putIfAbsent(source to it.url, it) }
+                }
+            }
+            manga.map { remote ->
+                val local = existing.getOrPut(remote.source to remote.url) { insertNetworkManga(remote) }
+                if (local.favorite) local else local.copy(title = remote.title)
+            }
         }
+    }
+
+    private fun Database.insertNetworkManga(manga: Manga): Manga {
+        mangasQueries.insert(
+            source = manga.source,
+            url = manga.url,
+            artist = manga.artist,
+            author = manga.author,
+            description = manga.description,
+            genre = manga.genre,
+            title = manga.title,
+            status = manga.status,
+            thumbnailUrl = manga.thumbnailUrl,
+            favorite = manga.favorite,
+            lastUpdate = manga.lastUpdate,
+            nextUpdate = manga.nextUpdate,
+            calculateInterval = manga.fetchInterval.toLong(),
+            initialized = manga.initialized,
+            viewerFlags = manga.viewerFlags,
+            chapterFlags = manga.chapterFlags,
+            coverLastModified = manga.coverLastModified,
+            dateAdded = manga.dateAdded,
+            updateStrategy = manga.updateStrategy,
+        )
+        return manga.copy(id = mangasQueries.selectLastInsertedRowId().executeAsOne())
     }
 
     override suspend fun update(update: MangaUpdate): Boolean {

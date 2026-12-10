@@ -5,21 +5,27 @@ import android.net.Uri
 import eu.kanade.tachiyomi.data.backup.BackupDecoder
 import eu.kanade.tachiyomi.data.backup.BackupNotifier
 import eu.kanade.tachiyomi.data.backup.models.BackupCategory
-import eu.kanade.tachiyomi.data.backup.models.BackupManga
 import eu.kanade.tachiyomi.data.backup.models.BackupPreference
 import eu.kanade.tachiyomi.data.backup.models.BackupSourcePreferences
 import eu.kanade.tachiyomi.data.backup.restore.restorers.CategoriesRestorer
 import eu.kanade.tachiyomi.data.backup.restore.restorers.MangaRestorer
 import eu.kanade.tachiyomi.data.backup.restore.restorers.PreferenceRestorer
 import eu.kanade.tachiyomi.util.system.createFileInCacheDir
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.chunked
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import tachiyomi.core.i18n.stringResource
 import tachiyomi.i18n.MR
 import java.io.File
 import java.text.SimpleDateFormat
+import java.util.BitSet
 import java.util.Date
 import java.util.Locale
 
@@ -35,6 +41,7 @@ class BackupRestorer(
 
     private var restoreAmount = 0
     private var restoreProgress = 0
+    private val progressLock = Mutex()
     private val errors = mutableListOf<Pair<Date, String>>()
 
     /**
@@ -61,14 +68,21 @@ class BackupRestorer(
     }
 
     private suspend fun restoreFromFile(uri: Uri, options: RestoreOptions) {
-        val backup = BackupDecoder(context).decode(uri)
+        val decoder = BackupDecoder(context)
+        val isExisting = if (options.library) mangaRestorer.getExistingMatcher() else null
+        val existingIndices = BitSet()
+        var index = 0
+        val (entryCount, backup) = decoder.inspect(uri) { entry ->
+            if (isExisting?.invoke(entry) == true) existingIndices.set(index)
+            index++
+        }
 
         // Store source mapping for error messages
         val backupMaps = backup.backupSources + backup.backupBrokenSources.map { it.toBackupSource() }
         sourceMapping = backupMaps.associate { it.sourceId to it.name }
 
         if (options.library) {
-            restoreAmount += backup.backupManga.size + 1 // +1 for categories
+            restoreAmount += entryCount + 1 // +1 for categories
         }
         if (options.appSettings) {
             restoreAmount += 1
@@ -78,8 +92,10 @@ class BackupRestorer(
         }
 
         coroutineScope {
-            if (options.library) {
+            val categories = if (options.library) {
                 restoreCategories(backup.backupCategories)
+            } else {
+                null
             }
             if (options.appSettings) {
                 restoreAppPreferences(backup.backupPreferences)
@@ -88,7 +104,8 @@ class BackupRestorer(
                 restoreSourcePreferences(backup.backupSourcePreferences)
             }
             if (options.library) {
-                restoreManga(backup.backupManga, backup.backupCategories)
+                categories?.join()
+                restoreManga(decoder, uri, existingIndices, backup.backupCategories)
             }
 
             // TODO: optionally trigger online library + tracker update
@@ -99,59 +116,61 @@ class BackupRestorer(
         ensureActive()
         categoriesRestorer.restoreCategories(backupCategories)
 
-        restoreProgress += 1
-        notifier.showRestoreProgress(
-            context.stringResource(MR.strings.categories),
-            restoreProgress,
-            restoreAmount,
-            isSync,
-        )
+        reportProgress(context.stringResource(MR.strings.categories))
     }
 
     private fun CoroutineScope.restoreManga(
-        backupMangas: List<BackupManga>,
+        decoder: BackupDecoder,
+        uri: Uri,
+        existingIndices: BitSet,
         backupCategories: List<BackupCategory>,
     ) = launch {
-        mangaRestorer.sortByNew(backupMangas)
-            .forEach {
-                ensureActive()
-
-                try {
-                    mangaRestorer.restoreManga(it, backupCategories)
-                } catch (e: Exception) {
-                    val sourceName = sourceMapping[it.source] ?: it.source.toString()
-                    errors.add(Date() to "${it.title} [$sourceName]: ${e.message}")
+        flow {
+            emitAll(decoder.entries(uri) { !existingIndices[it] })
+            if (!existingIndices.isEmpty) emitAll(decoder.entries(uri, existingIndices::get))
+        }.chunked(32).collect { entries ->
+            ensureActive()
+            try {
+                mangaRestorer.restoreBatch(entries, backupCategories)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // If a batch is rolled back, isolate the failing entries and restore the rest.
+                for (entry in entries) {
+                    ensureActive()
+                    try {
+                        mangaRestorer.restoreManga(entry, backupCategories)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        val sourceName = sourceMapping[entry.source] ?: entry.source.toString()
+                        errors.add(Date() to "${entry.title} [$sourceName]: ${e.message}")
+                    }
                 }
-
-                restoreProgress += 1
-                notifier.showRestoreProgress(it.title, restoreProgress, restoreAmount, isSync)
             }
+            reportProgress(entries.last().title, entries.size)
+        }
+    }
+
+    private suspend fun reportProgress(title: String, count: Int = 1) {
+        progressLock.withLock {
+            restoreProgress += count
+            notifier.showRestoreProgress(title, restoreProgress, restoreAmount, isSync)
+        }
     }
 
     private fun CoroutineScope.restoreAppPreferences(preferences: List<BackupPreference>) = launch {
         ensureActive()
         preferenceRestorer.restoreAppPreferences(preferences)
 
-        restoreProgress += 1
-        notifier.showRestoreProgress(
-            context.stringResource(MR.strings.app_settings),
-            restoreProgress,
-            restoreAmount,
-            isSync,
-        )
+        reportProgress(context.stringResource(MR.strings.app_settings))
     }
 
     private fun CoroutineScope.restoreSourcePreferences(preferences: List<BackupSourcePreferences>) = launch {
         ensureActive()
         preferenceRestorer.restoreSourcePreferences(preferences)
 
-        restoreProgress += 1
-        notifier.showRestoreProgress(
-            context.stringResource(MR.strings.source_settings),
-            restoreProgress,
-            restoreAmount,
-            isSync,
-        )
+        reportProgress(context.stringResource(MR.strings.source_settings))
     }
 
     private fun writeErrorLog(): File {

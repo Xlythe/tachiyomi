@@ -17,7 +17,11 @@ import okhttp3.Response
 import tachiyomi.core.i18n.stringResource
 import tachiyomi.i18n.MR
 import java.io.IOException
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
 
 class CloudflareInterceptor(
     private val context: Context,
@@ -26,6 +30,7 @@ class CloudflareInterceptor(
 ) : WebViewInterceptor(context, defaultUserAgentProvider) {
 
     private val executor = ContextCompat.getMainExecutor(context)
+    private val hostChallenges = ConcurrentHashMap<String, CompletableFuture<Unit>>()
 
     override fun shouldIntercept(response: Response): Boolean {
         // Check if Cloudflare anti-bot is on
@@ -39,11 +44,7 @@ class CloudflareInterceptor(
     ): Response {
         try {
             response.close()
-            cookieManager.remove(request.url, COOKIE_NAMES, 0)
-            val oldCookie = cookieManager.get(request.url)
-                .firstOrNull { it.name == "cf_clearance" }
-            resolveWithWebView(request, oldCookie)
-
+            resolveOnce(request)
             return chain.proceed(request)
         }
         // Because OkHttp's enqueue only handles IOExceptions, wrap the exception so that
@@ -52,6 +53,32 @@ class CloudflareInterceptor(
             throw IOException(context.stringResource(MR.strings.information_cloudflare_bypass_failure), e)
         } catch (e: Exception) {
             throw IOException(e)
+        }
+    }
+
+    private fun resolveOnce(request: Request) {
+        val host = request.url.host
+        val pending = CompletableFuture<Unit>()
+        val current = hostChallenges.putIfAbsent(host, pending)
+        if (current != null) {
+            try {
+                current.get(35, TimeUnit.SECONDS)
+            } catch (e: ExecutionException) {
+                throw (e.cause ?: e)
+            }
+            return
+        }
+
+        try {
+            val oldCookie = cookieManager.get(request.url).firstOrNull { it.name == "cf_clearance" }
+            cookieManager.remove(request.url, COOKIE_NAMES, 0)
+            resolveWithWebView(request, oldCookie)
+            pending.complete(Unit)
+        } catch (e: Throwable) {
+            pending.completeExceptionally(e)
+            throw e
+        } finally {
+            hostChallenges.remove(host, pending)
         }
     }
 

@@ -31,7 +31,7 @@ interface MangaRepository {
 
     suspend fun setMangaCategories(mangaId: Long, categoryIds: List<Long>)
 
-    suspend fun insert(manga: Manga): Long?
+    suspend fun resolveNetworkManga(manga: List<Manga>): List<Manga>
 
     suspend fun update(update: MangaUpdate): Boolean
 

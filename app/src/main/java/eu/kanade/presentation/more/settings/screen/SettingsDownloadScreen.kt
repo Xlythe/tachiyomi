@@ -15,7 +15,6 @@ import eu.kanade.presentation.more.settings.widget.TriStateListDialog
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.toImmutableMap
-import kotlinx.coroutines.runBlocking
 import tachiyomi.domain.category.interactor.GetCategories
 import tachiyomi.domain.category.model.Category
 import tachiyomi.domain.download.service.DownloadPreferences
@@ -35,9 +34,11 @@ object SettingsDownloadScreen : SearchableSettings {
     @Composable
     override fun getPreferences(): List<Preference> {
         val getCategories = remember { Injekt.get<GetCategories>() }
-        val allCategories by getCategories.subscribe().collectAsState(initial = runBlocking { getCategories.await() })
+        val allCategories by getCategories.subscribe().collectAsState(initial = emptyList())
 
         val downloadPreferences = remember { Injekt.get<DownloadPreferences>() }
+        val parallelSources by downloadPreferences.parallelSourceLimit().collectAsState()
+        val parallelPages by downloadPreferences.parallelPageLimit().collectAsState()
         return listOf(
             Preference.PreferenceItem.SwitchPreference(
                 pref = downloadPreferences.downloadOnlyOverWifi(),
@@ -51,6 +52,26 @@ object SettingsDownloadScreen : SearchableSettings {
                 pref = downloadPreferences.splitTallImages(),
                 title = stringResource(MR.strings.split_tall_images),
                 subtitle = stringResource(MR.strings.split_tall_images_summary),
+            ),
+            Preference.PreferenceItem.SliderPreference(
+                value = parallelSources.coerceIn(1, 10),
+                min = 1,
+                max = 10,
+                title = stringResource(MR.strings.pref_download_concurrent_sources),
+                onValueChanged = {
+                    downloadPreferences.parallelSourceLimit().set(it)
+                    true
+                },
+            ),
+            Preference.PreferenceItem.SliderPreference(
+                value = parallelPages.coerceIn(1, 15),
+                min = 1,
+                max = 15,
+                title = stringResource(MR.strings.pref_download_concurrent_pages),
+                onValueChanged = {
+                    downloadPreferences.parallelPageLimit().set(it)
+                    true
+                },
             ),
             getDeleteChaptersGroup(
                 downloadPreferences = downloadPreferences,

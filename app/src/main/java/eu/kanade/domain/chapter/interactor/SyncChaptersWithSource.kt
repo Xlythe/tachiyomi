@@ -10,6 +10,7 @@ import eu.kanade.tachiyomi.data.download.DownloadProvider
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.online.HttpSource
+import tachiyomi.data.DatabaseHandler
 import tachiyomi.data.chapter.ChapterSanitizer
 import tachiyomi.domain.chapter.interactor.GetChaptersByMangaId
 import tachiyomi.domain.chapter.interactor.ShouldUpdateDbChapter
@@ -34,6 +35,7 @@ class SyncChaptersWithSource(
     private val updateChapter: UpdateChapter,
     private val getChaptersByMangaId: GetChaptersByMangaId,
     private val getExcludedScanlators: GetExcludedScanlators,
+    private val handler: DatabaseHandler,
 ) {
 
     /**
@@ -183,18 +185,18 @@ class SyncChaptersWithSource(
             beforeAddingChapters()
         }
 
-        if (removedChapters.isNotEmpty()) {
-            val toDeleteIds = removedChapters.map { it.id }
-            chapterRepository.removeChaptersWithIds(toDeleteIds)
-        }
+        handler.await(inTransaction = true) {
+            if (removedChapters.isNotEmpty()) {
+                chapterRepository.removeChaptersWithIds(removedChapters.map { it.id })
+            }
 
-        if (updatedToAdd.isNotEmpty()) {
-            updatedToAdd = chapterRepository.addAll(updatedToAdd)
-        }
+            if (updatedToAdd.isNotEmpty()) {
+                updatedToAdd = chapterRepository.addAll(updatedToAdd)
+            }
 
-        if (updatedChapters.isNotEmpty()) {
-            val chapterUpdates = updatedChapters.map { it.toChapterUpdate() }
-            updateChapter.awaitAll(chapterUpdates)
+            if (updatedChapters.isNotEmpty()) {
+                updateChapter.awaitAll(updatedChapters.map { it.toChapterUpdate() })
+            }
         }
         val reAddedUrls = reAdded.map { it.url }.toHashSet()
 

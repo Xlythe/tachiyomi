@@ -11,6 +11,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runInterruptible
@@ -30,6 +32,7 @@ internal class HttpPageLoader(
     private val chapter: ReaderChapter,
     private val source: HttpSource,
     private val chapterCache: ChapterCache = Injekt.get(),
+    private val isBeingRead: () -> Boolean,
 ) : PageLoader() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -45,11 +48,11 @@ internal class HttpPageLoader(
         scope.launchIO {
             flow {
                 while (true) {
-                    emit(runInterruptible { queue.take() }.page)
+                    emit(runInterruptible { queue.take() })
                 }
             }
-                .filter { it.status == Page.State.QUEUE }
-                .collect(::internalLoadPage)
+                .filter { it.page.status == Page.State.QUEUE && (it.priority > 0 || isBeingRead()) }
+                .collect { internalLoadPage(it.page) }
         }
     }
 
@@ -60,14 +63,8 @@ internal class HttpPageLoader(
      * otherwise fallbacks to network.
      */
     override suspend fun getPages(): List<ReaderPage> {
-        val pages = try {
-            chapterCache.getPageListFromCache(chapter.chapter.toDomainChapter()!!)
-        } catch (e: Throwable) {
-            if (e is CancellationException) {
-                throw e
-            }
-            source.getPageList(chapter.chapter)
-        }
+        val pages = chapterCache.getPageListFromCache(chapter.chapter.toDomainChapter()!!)
+            ?: source.getPageList(chapter.chapter)
         return pages.mapIndexed { index, page ->
             // Don't trust sources and use our own indexing
             ReaderPage(index, page.url, page.imageUrl)
@@ -94,7 +91,6 @@ internal class HttpPageLoader(
         if (page.status == Page.State.QUEUE) {
             queuedPages += PriorityPage(page, 1).also { queue.offer(it) }
         }
-        queuedPages += preloadNextPages(page, preloadSize)
 
         suspendCancellableCoroutine<Nothing> { continuation ->
             continuation.invokeOnCancellation {
@@ -105,6 +101,10 @@ internal class HttpPageLoader(
                 }
             }
         }
+    }
+
+    override fun onPageSelected(page: ReaderPage) {
+        preloadNextPages(page, preloadSize)
     }
 
     /**
@@ -165,7 +165,7 @@ internal class HttpPageLoader(
      *
      * @param page the page whose source image has to be downloaded.
      */
-    private suspend fun internalLoadPage(page: ReaderPage) {
+    private suspend fun internalLoadPage(page: ReaderPage) = coroutineScope {
         try {
             if (page.imageUrl.isNullOrEmpty()) {
                 page.status = Page.State.LOAD_PAGE
@@ -173,19 +173,18 @@ internal class HttpPageLoader(
             }
             val imageUrl = page.imageUrl!!
 
-            if (!chapterCache.isImageInCache(imageUrl)) {
+            val imageFile = chapterCache.getImageFile(imageUrl) ?: run {
                 page.status = Page.State.DOWNLOAD_IMAGE
                 val imageResponse = source.getImage(page)
                 chapterCache.putImageToCache(imageUrl, imageResponse)
             }
 
-            page.stream = { chapterCache.getImageFile(imageUrl).inputStream() }
+            page.stream = { imageFile.inputStream() }
             page.status = Page.State.READY
         } catch (e: Throwable) {
+            if (e is CancellationException) throw e
+            ensureActive()
             page.status = Page.State.ERROR
-            if (e is CancellationException) {
-                throw e
-            }
         }
     }
 }

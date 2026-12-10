@@ -16,28 +16,35 @@ import eu.kanade.tachiyomi.util.storage.DiskUtil
 import eu.kanade.tachiyomi.util.storage.DiskUtil.NOMEDIA_FILE
 import eu.kanade.tachiyomi.util.storage.saveTo
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flatMapMerge
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import logcat.LogPriority
 import nl.adaptivity.xmlutil.serialization.XML
 import okhttp3.Response
@@ -47,7 +54,6 @@ import tachiyomi.core.metadata.comicinfo.ComicInfo
 import tachiyomi.core.storage.extension
 import tachiyomi.core.util.lang.launchIO
 import tachiyomi.core.util.lang.launchNow
-import tachiyomi.core.util.lang.withIOContext
 import tachiyomi.core.util.system.ImageUtil
 import tachiyomi.core.util.system.logcat
 import tachiyomi.domain.category.interactor.GetCategories
@@ -60,7 +66,9 @@ import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileNotFoundException
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -98,6 +106,8 @@ class Downloader(
     private val notifier by lazy { DownloadNotifier(context) }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
     private var downloaderJob: Job? = null
 
     /**
@@ -189,16 +199,20 @@ class Downloader(
     /**
      * Prepares the subscriptions to start downloading.
      */
+    @Synchronized
     private fun launchDownloaderJob() {
         if (isRunning) return
 
+        val previousJob = stoppingJob
         downloaderJob = scope.launch {
-            val activeDownloadsFlow = queueState.transformLatest { queue ->
+            previousJob?.join()
+            val requests = combine(queueState, downloadPreferences.parallelSourceLimit().changes(), ::Pair)
+            val activeDownloadsFlow = requests.transformLatest { (queue, parallelCount) ->
                 while (true) {
                     val activeDownloads = queue.asSequence()
                         .filter { it.status.value <= Download.State.DOWNLOADING.value } // Ignore completed downloads, leave them in the queue
                         .groupBy { it.source }
-                        .toList().take(5) // Concurrently download from 5 different sources
+                        .toList().take(parallelCount.coerceIn(1, 10))
                         .map { (_, downloads) -> downloads.first() }
                     emit(activeDownloads)
 
@@ -214,27 +228,76 @@ class Downloader(
 
             // Use supervisorScope to cancel child jobs when the downloader job is cancelled
             supervisorScope {
-                val downloadJobs = mutableMapOf<Download, Job>()
+                val sourceJobs = mutableMapOf<HttpSource, Job>()
+                val downloadJobs = ConcurrentHashMap<Download, Job>()
+                val directoryLocks = ConcurrentHashMap<Triple<String, String, String>, Mutex>()
+
+                launch {
+                    queueState.collect { queue ->
+                        val remaining = queue.toHashSet()
+                        downloadJobs.keys.filter { it !in remaining }.forEach {
+                            downloadJobs.remove(it)?.cancel()
+                        }
+                    }
+                }
 
                 activeDownloadsFlow.collectLatest { activeDownloads ->
-                    val downloadJobsToStop = downloadJobs.filter { it.key !in activeDownloads }
-                    downloadJobsToStop.forEach { (download, job) ->
+                    val activeSources = activeDownloads.map { it.source }
+                    sourceJobs.filterKeys { it !in activeSources }.forEach { (source, job) ->
                         job.cancel()
-                        downloadJobs.remove(download)
+                        sourceJobs.remove(source)
                     }
 
-                    val downloadsToStart = activeDownloads.filter { it !in downloadJobs }
-                    downloadsToStart.forEach { download ->
-                        downloadJobs[download] = launchDownloadJob(download)
+                    activeSources.filter { it !in sourceJobs }.forEach { source ->
+                        sourceJobs[source] = launchSourceJob(source, downloadJobs, directoryLocks)
                     }
                 }
             }
         }
     }
 
-    private fun CoroutineScope.launchDownloadJob(download: Download) = launchIO {
+    private fun CoroutineScope.launchSourceJob(
+        source: HttpSource,
+        downloadJobs: ConcurrentHashMap<Download, Job>,
+        directoryLocks: ConcurrentHashMap<Triple<String, String, String>, Mutex>,
+    ) = launchIO {
+        val slots = Semaphore(downloadPreferences.parallelPageLimit().get().coerceIn(1, 15))
+        while (true) {
+            val download = queueState.map { queue ->
+                queue.firstOrNull {
+                    it.source == source &&
+                        it.status.value <= Download.State.DOWNLOADING.value &&
+                        !downloadJobs.containsKey(it)
+                }
+            }.filterNotNull().first()
+            val target = Triple(
+                provider.getSourceDirName(download.source).lowercase(Locale.ROOT),
+                provider.getMangaDirName(download.manga.title).lowercase(Locale.ROOT),
+                provider.getChapterDirName(download.chapter.name, download.chapter.scanlator).lowercase(Locale.ROOT),
+            )
+            val lock = directoryLocks.computeIfAbsent(target) { Mutex() }
+            val pagesStarted = CompletableDeferred<Unit>()
+            val job = launchDownloadJob(download, slots, lock, pagesStarted)
+            downloadJobs[download] = job
+            job.invokeOnCompletion {
+                downloadJobs.remove(download, job)
+                pagesStarted.complete(Unit)
+            }
+            job.start()
+            // The next chapter can fill unused page slots while this one finishes and is archived.
+            pagesStarted.await()
+        }
+    }
+
+    private fun CoroutineScope.launchDownloadJob(
+        download: Download,
+        slots: Semaphore,
+        directoryLock: Mutex,
+        pagesStarted: CompletableDeferred<Unit>,
+    ) = launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
         try {
-            downloadChapter(download)
+            directoryLock.withLock { downloadChapter(download, slots, pagesStarted) }
+            ensureActive()
 
             // Remove successful download from queue
             if (download.status == Download.State.DOWNLOADED) {
@@ -245,6 +308,7 @@ class Downloader(
             }
         } catch (e: Throwable) {
             if (e is CancellationException) throw e
+            ensureActive()
             logcat(LogPriority.ERROR, e)
             notifier.onError(e.message)
             stop()
@@ -254,8 +318,14 @@ class Downloader(
     /**
      * Destroys the downloader subscriptions.
      */
+    private var stoppingJob: Job? = null
+
+    @Synchronized
     private fun cancelDownloaderJob() {
-        downloaderJob?.cancel()
+        downloaderJob?.let {
+            stoppingJob = it
+            it.cancel()
+        }
         downloaderJob = null
     }
 
@@ -271,14 +341,13 @@ class Downloader(
 
         val source = sourceManager.get(manga.source) as? HttpSource ?: return
         val wasEmpty = queueState.value.isEmpty()
-        val chaptersToQueue = chapters.asSequence()
-            // Filter out those already downloaded.
-            .filter { provider.findChapterDir(it.name, it.scanlator, manga.title, source) == null }
-            // Add chapters to queue from the start.
+        val queuedIds = queueState.value.mapTo(HashSet()) { it.chapter.id }
+        val candidates = chapters.filter { it.id !in queuedIds }
+        val downloadedIds = provider.findDownloadedChapterIds(candidates, manga, source)
+        val chaptersToQueue = candidates.asSequence()
+            .filter { it.id !in downloadedIds }
+            .distinctBy { it.id }
             .sortedByDescending { it.sourceOrder }
-            // Filter out those already enqueued.
-            .filter { chapter -> queueState.value.none { it.chapter.id == chapter.id } }
-            // Create a download for each one.
             .map { Download(source, manga, it) }
             .toList()
 
@@ -313,8 +382,19 @@ class Downloader(
      *
      * @param download the chapter to be downloaded.
      */
-    private suspend fun downloadChapter(download: Download) {
+    private suspend fun downloadChapter(download: Download, slots: Semaphore, pagesStarted: CompletableDeferred<Unit>) {
         val mangaDir = provider.getMangaDir(download.manga.title, download.source)
+        val chapterDirname = provider.getChapterDirName(download.chapter.name, download.chapter.scanlator)
+
+        // A stopped download may have reached its final location before it was indexed.
+        if (mangaDir.findFile("$chapterDirname.cbz", true) != null ||
+            mangaDir.findFile(chapterDirname, true) != null
+        ) {
+            cache.addChapter(chapterDirname, mangaDir, download.manga)
+            download.status = Download.State.DOWNLOADED
+            mangaDir.findFile(chapterDirname + TMP_DIR_SUFFIX, true)?.delete()
+            return
+        }
 
         val availSpace = DiskUtil.getAvailableStorageSpace(mangaDir)
         if (availSpace != -1L && availSpace < MIN_DISK_SPACE) {
@@ -327,7 +407,6 @@ class Downloader(
             return
         }
 
-        val chapterDirname = provider.getChapterDirName(download.chapter.name, download.chapter.scanlator)
         val tmpDir = mangaDir.createDirectory(chapterDirname + TMP_DIR_SUFFIX)!!
 
         try {
@@ -353,28 +432,27 @@ class Downloader(
             download.status = Download.State.DOWNLOADING
 
             // Start downloading images, consider we can have downloaded images already
-            // Concurrently do 2 pages at a time
-            pageList.asFlow()
-                .flatMapMerge(concurrency = 2) { page ->
-                    flow {
+            coroutineScope {
+                for (page in pageList) {
+                    slots.acquire()
+                    launch(Dispatchers.IO) {
                         // Fetch image URL if necessary
                         if (page.imageUrl.isNullOrEmpty()) {
                             page.status = Page.State.LOAD_PAGE
                             try {
                                 page.imageUrl = download.source.getImageUrl(page)
                             } catch (e: Throwable) {
+                                if (e is CancellationException) throw e
                                 page.status = Page.State.ERROR
                             }
                         }
 
-                        withIOContext { getOrDownloadImage(page, download, tmpDir) }
-                        emit(page)
-                    }.flowOn(Dispatchers.IO)
+                        getOrDownloadImage(page, download, tmpDir)
+                        notifier.onProgressChange(download)
+                    }.invokeOnCompletion { slots.release() }
                 }
-                .collect {
-                    // Do when page is downloaded.
-                    notifier.onProgressChange(download)
-                }
+                pagesStarted.complete(Unit)
+            }
 
             // Do after download completes
 
@@ -443,13 +521,15 @@ class Downloader(
 
         try {
             // If the image is already downloaded, do nothing. Otherwise download from network
-            val file = when {
-                imageFile != null -> imageFile
-                chapterCache.isImageInCache(
-                    page.imageUrl!!,
-                ) -> copyImageFromCache(chapterCache.getImageFile(page.imageUrl!!), tmpDir, filename)
-                else -> downloadImage(page, download.source, tmpDir, filename)
-            }
+            val file = imageFile
+                ?: chapterCache.getImageFile(page.imageUrl!!)?.let { cached ->
+                    try {
+                        copyImageFromCache(cached, tmpDir, filename)
+                    } catch (_: FileNotFoundException) {
+                        null // The cache may expire between lookup and copying.
+                    }
+                }
+                ?: downloadImage(page, download.source, tmpDir, filename)
 
             // When the page is ready, set page path, progress (just in case) and status
             splitTallImageIfNeeded(page, tmpDir)
@@ -459,6 +539,7 @@ class Downloader(
             page.status = Page.State.READY
         } catch (e: Throwable) {
             if (e is CancellationException) throw e
+            currentCoroutineContext().ensureActive()
             // Mark this page as error and allow to download the remaining
             page.progress = 0
             page.status = Page.State.ERROR
@@ -652,12 +733,14 @@ class Downloader(
     }
 
     private fun addAllToQueue(downloads: List<Download>) {
-        _queueState.update {
-            downloads.forEach { download ->
+        _queueState.update { queue ->
+            val queuedIds = queue.mapTo(HashSet()) { it.chapter.id }
+            val toAdd = downloads.filter { queuedIds.add(it.chapter.id) }
+            toAdd.forEach { download ->
                 download.status = Download.State.QUEUE
             }
-            store.addAll(downloads)
-            it + downloads
+            store.addAll(toAdd)
+            queue + toAdd
         }
     }
 

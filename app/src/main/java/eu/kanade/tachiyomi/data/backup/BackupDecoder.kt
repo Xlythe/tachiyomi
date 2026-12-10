@@ -3,41 +3,49 @@ package eu.kanade.tachiyomi.data.backup
 import android.content.Context
 import android.net.Uri
 import eu.kanade.tachiyomi.data.backup.models.Backup
-import eu.kanade.tachiyomi.data.backup.models.BackupSerializer
+import eu.kanade.tachiyomi.data.backup.models.BackupManga
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.protobuf.ProtoBuf
 import okio.buffer
 import okio.gzip
 import okio.source
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import java.io.IOException
 
 class BackupDecoder(
     private val context: Context,
     private val parser: ProtoBuf = Injekt.get(),
 ) {
 
-    /**
-     * Decode a potentially-gzipped backup.
-     */
-    fun decode(uri: Uri): Backup {
-        return context.contentResolver.openInputStream(uri)!!.use { inputStream ->
-            val source = inputStream.source().buffer()
+    fun inspect(uri: Uri, onEntry: (BackupManga) -> Unit = {}): Metadata = read(uri) { reader ->
+        var count = 0
+        while (reader.nextEntry()) {
+            onEntry(reader.readEntry())
+            count++
+        }
+        Metadata(count, reader.readMetadata())
+    }
 
-            val peeked = source.peek().apply {
-                require(2)
+    fun entries(uri: Uri, include: (Int) -> Boolean = { true }): Flow<BackupManga> = flow {
+        read(uri) { reader ->
+            var index = 0
+            while (reader.nextEntry()) {
+                if (include(index++)) emit(reader.readEntry()) else reader.skipEntry()
             }
-            val id1id2 = peeked.readShort()
-            val backupString = if (id1id2.toInt() == 0x1f8b) { // 0x1f8b is gzip magic bytes
-                source.gzip().buffer()
-            } else {
-                source
-            }.use { it.readByteArray() }
-
-            if (backupString.isEmpty()) {
-                return Backup(backupManga = emptyList())
-            }
-
-            parser.decodeFromByteArray(BackupSerializer, backupString)
         }
     }
+
+    private inline fun <T> read(uri: Uri, block: (BackupReader) -> T): T {
+        val input = context.contentResolver.openInputStream(uri) ?: throw IOException("Unable to open backup")
+        return input.use { inputStream ->
+            val source = inputStream.source().buffer()
+            val type = source.peek().readShort().toInt()
+            val backupSource = if (type == 0x1f8b) source.gzip().buffer() else source
+            backupSource.use { block(BackupReader(it, parser)) }
+        }
+    }
+
+    data class Metadata(val entryCount: Int, val backup: Backup)
 }

@@ -138,6 +138,10 @@ class ReaderViewModel @JvmOverloads constructor(
      */
     private var loader: ChapterLoader? = null
 
+    @Volatile
+    private var activePageChapter: ReaderChapter? = null
+    private var lastPrefetchPage: ReaderPage? = null
+
     /**
      * The time the chapter was started reading
      */
@@ -277,7 +281,15 @@ class ReaderViewModel @JvmOverloads constructor(
                         manga.downloadedFilterRaw == Manga.CHAPTER_SHOW_NOT_DOWNLOADED
                     val usesDownloadFilter = readerPreferences.skipFiltered().get() && filtersByDownload
                     if (basePreferences.downloadedOnly().get() || usesDownloadFilter) downloadCheck?.join()
-                    loader = ChapterLoader(context, downloadManager, downloadProvider, tempFileManager, manga, source)
+                    loader = ChapterLoader(
+                        context,
+                        downloadManager,
+                        downloadProvider,
+                        tempFileManager,
+                        manga,
+                        source,
+                        isBeingRead = { it === activePageChapter },
+                    )
 
                     loadChapter(loader!!, chapterList.first { chapterId == it.chapter.id })
                     Result.success(true)
@@ -434,6 +446,11 @@ class ReaderViewModel @JvmOverloads constructor(
 
         val selectedChapter = page.chapter
         val pages = selectedChapter.pages ?: return
+        activePageChapter = selectedChapter
+        if (lastPrefetchPage !== page) {
+            lastPrefetchPage = page
+            selectedChapter.pageLoader?.onPageSelected(page)
+        }
 
         // Save last page read and mark as read if needed
         viewModelScope.launchNonCancellable {

@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.data.download
 
 import android.content.Context
+import android.net.Uri
 import android.provider.DocumentsContract
 import com.hippo.unifile.UniFile
 import eu.kanade.tachiyomi.source.Source
@@ -58,7 +59,7 @@ class DownloadProvider(
      * @param source the source to query.
      */
     fun findSourceDir(source: Source): UniFile? {
-        return downloadsDir?.findFile(getSourceDirName(source), true)
+        return downloadsDir?.findDownloadChild(getSourceDirName(source))
     }
 
     /**
@@ -69,7 +70,7 @@ class DownloadProvider(
      */
     fun findMangaDir(mangaTitle: String, source: Source): UniFile? {
         val sourceDir = findSourceDir(source)
-        return sourceDir?.findFile(getMangaDirName(mangaTitle), true)
+        return sourceDir?.findDownloadChild(getMangaDirName(mangaTitle))
     }
 
     /**
@@ -82,18 +83,7 @@ class DownloadProvider(
      */
     fun findChapterDir(chapterName: String, chapterScanlator: String?, mangaTitle: String, source: Source): UniFile? {
         val mangaDir = findMangaDir(mangaTitle, source) ?: return null
-        val names = getValidChapterDirNames(chapterName, chapterScanlator)
-        if (DocumentsContract.isTreeUri(mangaDir.uri)) {
-            val entries = mangaDir.downloadEntries(context)
-            if (entries != null) {
-                for (name in names) {
-                    val match = entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: continue
-                    UniFile.fromUri(context, match.uri)?.let { return it }
-                }
-                return null
-            }
-        }
-        return names.firstNotNullOfOrNull { mangaDir.findFile(it, true) }
+        return getValidChapterDirNames(chapterName, chapterScanlator).firstNotNullOfOrNull(chapterLookup(mangaDir))
     }
 
     /**
@@ -105,11 +95,34 @@ class DownloadProvider(
      */
     fun findChapterDirs(chapters: List<Chapter>, manga: Manga, source: Source): Pair<UniFile?, List<UniFile>> {
         val mangaDir = findMangaDir(manga.title, source) ?: return null to emptyList()
+        val findChapter = chapterLookup(mangaDir)
         return mangaDir to chapters.mapNotNull { chapter ->
-            getValidChapterDirNames(chapter.name, chapter.scanlator).asSequence()
-                .mapNotNull { mangaDir.findFile(it, true) }
-                .firstOrNull()
+            getValidChapterDirNames(chapter.name, chapter.scanlator).firstNotNullOfOrNull(findChapter)
         }
+    }
+
+    fun findDownloadedChapterIds(chapters: List<Chapter>, manga: Manga, source: Source): Set<Long> {
+        if (chapters.isEmpty()) return emptySet()
+        val mangaDir = findMangaDir(manga.title, source) ?: return emptySet()
+        val findChapter = chapterLookup(mangaDir)
+        return chapters.mapNotNullTo(HashSet()) { chapter ->
+            val directory = getValidChapterDirNames(chapter.name, chapter.scanlator).firstNotNullOfOrNull(findChapter)
+            chapter.id.takeIf { directory != null }
+        }
+    }
+
+    private fun chapterLookup(mangaDir: UniFile): (String) -> UniFile? {
+        val entries = if (DocumentsContract.isTreeUri(mangaDir.uri)) mangaDir.downloadEntries(context) else null
+        if (entries == null) return { mangaDir.findDownloadChild(it) }
+
+        val byName = sortedMapOf<String, Uri>(String.CASE_INSENSITIVE_ORDER)
+        entries.forEach { byName.putIfAbsent(it.name, it.uri) }
+        return { name -> byName[name]?.let { UniFile.fromUri(context, it) } }
+    }
+
+    private fun UniFile.findDownloadChild(name: String): UniFile? {
+        // Exact lookup in a raw directory can avoid enumerating its children.
+        return if (uri.scheme == "file") findFile(name) ?: findFile(name, true) else findFile(name, true)
     }
 
     /**

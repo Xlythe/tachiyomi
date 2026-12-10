@@ -10,6 +10,7 @@ CREATE TABLE history(
 );
 
 CREATE INDEX history_history_chapter_id_index ON history(chapter_id);
+CREATE INDEX idx_history_last_read ON history(last_read);
 
 getHistoryByMangaId:
 SELECT
@@ -32,6 +33,12 @@ FROM history H
 JOIN chapters C
 ON H.chapter_id = C._id
 WHERE C.url = :chapterUrl AND C._id = H.chapter_id;
+
+getHistoryWithChapterUrlByMangaId:
+SELECT C.url, H.last_read, H.time_read
+FROM history H
+JOIN chapters C ON H.chapter_id = C._id
+WHERE C.manga_id = :mangaId;
 
 resetHistoryById:
 UPDATE history

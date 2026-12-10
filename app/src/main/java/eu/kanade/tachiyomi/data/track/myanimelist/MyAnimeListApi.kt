@@ -10,8 +10,6 @@ import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.network.parseAs
 import eu.kanade.tachiyomi.util.PkceUtil
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.boolean
@@ -19,6 +17,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.float
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.int
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -81,21 +80,16 @@ class MyAnimeListApi(
                 // MAL API throws a 400 when the query is over 64 characters...
                 .appendQueryParameter("q", query.take(64))
                 .appendQueryParameter("nsfw", "true")
+                .appendQueryParameter("fields", SEARCH_FIELDS)
                 .build()
             with(json) {
                 authClient.newCall(GET(url.toString()))
                     .awaitSuccess()
                     .parseAs<JsonObject>()
-                    .let {
-                        it["data"]!!.jsonArray
-                            .map { data -> data.jsonObject["node"]!!.jsonObject }
-                            .map { node ->
-                                val id = node["id"]!!.jsonPrimitive.int
-                                async { getMangaDetails(id) }
-                            }
-                            .awaitAll()
-                            .filter { trackSearch -> !trackSearch.publishing_type.contains("novel") }
-                    }
+                    .getValue("data").jsonArray
+                    .map { it.jsonObject.getValue("node").jsonObject }
+                    .filterNot { it["media_type"]?.jsonPrimitive?.contentOrNull.orEmpty().contains("novel") }
+                    .map(::parseSearchItem)
             }
         }
     }
@@ -104,39 +98,13 @@ class MyAnimeListApi(
         return withIOContext {
             val url = "$baseApiUrl/manga".toUri().buildUpon()
                 .appendPath(id.toString())
-                .appendQueryParameter(
-                    "fields",
-                    "id,title,synopsis,num_chapters,mean,main_picture,status,media_type,start_date",
-                )
+                .appendQueryParameter("fields", SEARCH_FIELDS)
                 .build()
             with(json) {
                 authClient.newCall(GET(url.toString()))
                     .awaitSuccess()
                     .parseAs<JsonObject>()
-                    .let {
-                        val obj = it.jsonObject
-                        TrackSearch.create(trackId).apply {
-                            remote_id = obj["id"]!!.jsonPrimitive.long
-                            title = obj["title"]!!.jsonPrimitive.content
-                            summary = obj["synopsis"]?.jsonPrimitive?.content ?: ""
-                            total_chapters = obj["num_chapters"]!!.jsonPrimitive.int
-                            score = obj["mean"]?.jsonPrimitive?.floatOrNull ?: -1f
-                            cover_url =
-                                obj["main_picture"]?.jsonObject?.get("large")?.jsonPrimitive?.content
-                                    ?: ""
-                            tracking_url = "https://myanimelist.net/manga/$remote_id"
-                            publishing_status =
-                                obj["status"]!!.jsonPrimitive.content.replace("_", " ")
-                            publishing_type =
-                                obj["media_type"]!!.jsonPrimitive.content.replace("_", " ")
-                            start_date = try {
-                                val outputDf = SimpleDateFormat("yyyy-MM-dd", Locale.US)
-                                outputDf.format(obj["start_date"]!!)
-                            } catch (e: Exception) {
-                                ""
-                            }
-                        }
-                    }
+                    .let(::parseSearchItem)
             }
         }
     }
@@ -198,35 +166,25 @@ class MyAnimeListApi(
 
     suspend fun findListItems(query: String, offset: Int = 0): List<TrackSearch> {
         return withIOContext {
-            val json = getListPage(offset)
-            val obj = json.jsonObject
-
-            val matches = obj["data"]!!.jsonArray
-                .filter {
-                    it.jsonObject["node"]!!.jsonObject["title"]!!.jsonPrimitive.content.contains(
-                        query,
-                        ignoreCase = true,
-                    )
-                }
-                .map {
-                    val id = it.jsonObject["node"]!!.jsonObject["id"]!!.jsonPrimitive.int
-                    async { getMangaDetails(id) }
-                }
-                .awaitAll()
-
-            // Check next page if there's more
-            if (!obj["paging"]!!.jsonObject["next"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()) {
-                matches + findListItems(query, offset + listPaginationAmount)
-            } else {
-                matches
-            }
+            val matches = mutableListOf<TrackSearch>()
+            var pageOffset = offset
+            do {
+                val page = getListPage(pageOffset)
+                page.getValue("data").jsonArray
+                    .map { it.jsonObject.getValue("node").jsonObject }
+                    .filter { it.getValue("title").jsonPrimitive.content.contains(query, ignoreCase = true) }
+                    .mapTo(matches, ::parseSearchItem)
+                pageOffset += listPaginationAmount
+                val next = page.getValue("paging").jsonObject["next"]?.jsonPrimitive?.contentOrNull
+            } while (!next.isNullOrBlank())
+            matches
         }
     }
 
     private suspend fun getListPage(offset: Int): JsonObject {
         return withIOContext {
             val urlBuilder = "$baseApiUrl/users/@me/mangalist".toUri().buildUpon()
-                .appendQueryParameter("fields", "list_status{start_date,finish_date}")
+                .appendQueryParameter("fields", SEARCH_FIELDS)
                 .appendQueryParameter("limit", listPaginationAmount.toString())
             if (offset > 0) {
                 urlBuilder.appendQueryParameter("offset", offset.toString())
@@ -241,6 +199,21 @@ class MyAnimeListApi(
                     .awaitSuccess()
                     .parseAs()
             }
+        }
+    }
+
+    private fun parseSearchItem(item: JsonObject): TrackSearch {
+        return TrackSearch.create(trackId).apply {
+            remote_id = item.getValue("id").jsonPrimitive.long
+            title = item.getValue("title").jsonPrimitive.content
+            summary = item["synopsis"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            total_chapters = item["num_chapters"]?.jsonPrimitive?.intOrNull ?: 0
+            score = item["mean"]?.jsonPrimitive?.floatOrNull ?: -1f
+            cover_url = (item["main_picture"] as? JsonObject)?.get("large")?.jsonPrimitive?.contentOrNull.orEmpty()
+            tracking_url = "https://myanimelist.net/manga/$remote_id"
+            publishing_status = item["status"]?.jsonPrimitive?.contentOrNull.orEmpty().replace("_", " ")
+            publishing_type = item["media_type"]?.jsonPrimitive?.contentOrNull.orEmpty().replace("_", " ")
+            start_date = item["start_date"]?.jsonPrimitive?.contentOrNull.orEmpty()
         }
     }
 
@@ -282,6 +255,9 @@ class MyAnimeListApi(
 
         private const val baseOAuthUrl = "https://myanimelist.net/v1/oauth2"
         private const val baseApiUrl = "https://api.myanimelist.net/v2"
+
+        private const val SEARCH_FIELDS =
+            "id,title,synopsis,num_chapters,mean,main_picture,status,media_type,start_date"
 
         private const val listPaginationAmount = 250
 

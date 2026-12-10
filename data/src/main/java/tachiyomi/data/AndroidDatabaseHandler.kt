@@ -11,6 +11,7 @@ import app.cash.sqldelight.db.SqlDriver
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 
 class AndroidDatabaseHandler(
@@ -21,6 +22,7 @@ class AndroidDatabaseHandler(
 ) : DatabaseHandler {
 
     val suspendingTransactionId = ThreadLocal<Int>()
+    internal val transactionMutex = Mutex()
 
     override suspend fun <T> await(inTransaction: Boolean, block: suspend Database.() -> T): T {
         return dispatch(inTransaction, block)

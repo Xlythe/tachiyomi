@@ -5,6 +5,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicInteger
@@ -36,22 +37,26 @@ internal suspend fun AndroidDatabaseHandler.getCurrentDatabaseContext(): Corouti
  * The dispatcher used to execute the given [block] will utilize threads from SQLDelight's query executor.
  */
 internal suspend fun <T> AndroidDatabaseHandler.withTransaction(block: suspend () -> T): T {
-    // Use inherited transaction context if available, this allows nested suspending transactions.
-    val transactionContext =
-        coroutineContext[TransactionElement]?.transactionDispatcher ?: createTransactionContext()
-    return withContext(transactionContext) {
-        val transactionElement = coroutineContext[TransactionElement]!!
-        transactionElement.acquire()
-        try {
-            db.transactionWithResult {
-                runBlocking(transactionContext) {
-                    block()
+    suspend fun execute(context: CoroutineContext): T {
+        return withContext(context) {
+            val element = coroutineContext[TransactionElement]!!
+            val blockingContext = coroutineContext.minusKey(Job)
+            element.acquire()
+            try {
+                db.transactionWithResult {
+                    runBlocking(blockingContext) { block() }
                 }
+            } finally {
+                element.release()
             }
-        } finally {
-            transactionElement.release()
         }
     }
+
+    val inherited = coroutineContext[TransactionElement]
+    if (inherited != null) return execute(inherited.transactionDispatcher)
+
+    // Queue writers before reserving a thread for the transaction.
+    return transactionMutex.withLock { execute(createTransactionContext()) }
 }
 
 /**

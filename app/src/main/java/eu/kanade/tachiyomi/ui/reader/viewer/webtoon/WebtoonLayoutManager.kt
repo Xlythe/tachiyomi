@@ -174,10 +174,9 @@ class WebtoonLayoutManager(context: Context) : LinearLayoutManager(context) {
         }
     }
 
-    /**
-     * Extra layout space is set to half the screen height.
-     */
-    private val extraLayoutSpace = context.resources.displayMetrics.heightPixels / 2
+    private val fallbackViewportHeight = context.resources.displayMetrics.heightPixels
+    internal val pageScrollDistance: Int
+        get() = (height.takeIf { it > 0 } ?: fallbackViewportHeight) * 3 / 4
 
     init {
         isItemPrefetchEnabled = false
@@ -186,9 +185,8 @@ class WebtoonLayoutManager(context: Context) : LinearLayoutManager(context) {
     /**
      * Returns the custom extra layout space.
      */
-    override fun getExtraLayoutSpace(state: RecyclerView.State): Int {
-        return extraLayoutSpace
-    }
+    @Deprecated("Deprecated in Java")
+    override fun getExtraLayoutSpace(state: RecyclerView.State): Int = pageScrollDistance
 
     /**
      * Returns the position of the last item whose end side is visible on screen.

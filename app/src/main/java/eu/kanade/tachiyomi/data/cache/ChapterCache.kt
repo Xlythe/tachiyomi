@@ -2,229 +2,121 @@ package eu.kanade.tachiyomi.data.cache
 
 import android.content.Context
 import android.text.format.Formatter
-import com.jakewharton.disklrucache.DiskLruCache
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.util.storage.DiskUtil
 import eu.kanade.tachiyomi.util.storage.saveTo
-import kotlinx.serialization.encodeToString
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import logcat.LogPriority
 import okhttp3.Response
-import okio.buffer
-import okio.sink
 import tachiyomi.core.util.system.logcat
 import tachiyomi.domain.chapter.model.Chapter
 import java.io.File
 import java.io.IOException
+import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.hours
 
-/**
- * Class used to create chapter cache
- * For each image in a chapter a file is created
- * For each chapter a Json list is created and converted to a file.
- * The files are in format *md5key*.0
- *
- * @param context the application context.
- */
 class ChapterCache(
     private val context: Context,
     private val json: Json,
 ) {
-
-    /** Cache class used for cache management. */
-    private val diskCache = DiskLruCache.open(
-        File(context.cacheDir, "chapter_disk_cache"),
-        PARAMETER_APP_VERSION,
-        PARAMETER_VALUE_COUNT,
-        PARAMETER_CACHE_SIZE,
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val root = File(context.cacheDir, "chapter_cache")
+    private val indexes = File(context.noBackupFilesDir, "chapter_cache")
+    private val pageLists = TtlDiskCache(
+        File(root, "pages"),
+        File(indexes, "pages.index"),
+        1.hours,
+        scope,
+        maxSize = 5 * MIB,
     )
+    private val images = TtlDiskCache(
+        File(root, "images"),
+        File(indexes, "images.index"),
+        1.days,
+        scope,
+        maxSize = 95 * MIB,
+    )
+    private val fingerprintFile = File(context.filesDir, "chapter_cache_extension_fingerprint")
 
-    /**
-     * Returns directory of cache.
-     */
-    private val cacheDir: File = diskCache.directory
+    @Volatile
+    private var namespace: String? = null
 
-    /**
-     * Returns real size of directory.
-     */
-    private val realSize: Long
-        get() = DiskUtil.getDirectorySize(cacheDir)
-
-    /**
-     * Returns real size of directory in human readable format.
-     */
-    val readableSize: String
-        get() = Formatter.formatFileSize(context, realSize)
-
-    /**
-     * Get page list from cache.
-     *
-     * @param chapter the chapter.
-     * @return the list of pages.
-     */
-    fun getPageListFromCache(chapter: Chapter): List<Page> {
-        // Get the key for the chapter.
-        val key = DiskUtil.hashKeyForDisk(getKey(chapter))
-
-        // Convert JSON string to list of objects. Throws an exception if snapshot is null
-        return diskCache.get(key).use {
-            json.decodeFromString(it.getString(0))
+    init {
+        scope.launch {
+            File(context.cacheDir, "chapter_disk_cache").deleteRecursively()
+            pageLists.warmUp()
+            images.warmUp()
         }
     }
 
-    /**
-     * Add page list to disk cache.
-     *
-     * @param chapter the chapter.
-     * @param pages list of pages.
-     */
-    fun putPageListToCache(chapter: Chapter, pages: List<Page>) {
-        // Convert list of pages to json string.
-        val cachedValue = json.encodeToString(pages)
+    suspend fun readableSize(): String = Formatter.formatFileSize(context, pageLists.totalSize() + images.totalSize())
 
-        // Initialize the editor (edits the values for an entry).
-        var editor: DiskLruCache.Editor? = null
-
-        try {
-            // Get editor from md5 key.
-            val key = DiskUtil.hashKeyForDisk(getKey(chapter))
-            editor = diskCache.edit(key) ?: return
-
-            // Write chapter urls to cache.
-            editor.newOutputStream(0).sink().buffer().use {
-                it.write(cachedValue.toByteArray())
-                it.flush()
-            }
-
-            diskCache.flush()
-            editor.commit()
-            editor.abortUnlessCommitted()
-        } catch (e: Exception) {
-            logcat(LogPriority.WARN, e) { "Failed to put page list to cache" }
-            // Ignore.
-        } finally {
-            editor?.abortUnlessCommitted()
-        }
-    }
-
-    /**
-     * Returns true if image is in cache.
-     *
-     * @param imageUrl url of image.
-     * @return true if in cache otherwise false.
-     */
-    fun isImageInCache(imageUrl: String): Boolean {
+    suspend fun getPageListFromCache(chapter: Chapter): List<Page>? {
+        val key = cacheKey("${chapter.mangaId}:${chapter.url}")
+        val input = pageLists.open(key) ?: return null
         return try {
-            diskCache.get(DiskUtil.hashKeyForDisk(imageUrl)).use { it != null }
-        } catch (e: IOException) {
-            false
-        }
-    }
-
-    /**
-     * Get image file from url.
-     *
-     * @param imageUrl url of image.
-     * @return path of image.
-     */
-    fun getImageFile(imageUrl: String): File {
-        // Get file from md5 key.
-        val imageName = DiskUtil.hashKeyForDisk(imageUrl) + ".0"
-        return File(diskCache.directory, imageName)
-    }
-
-    /**
-     * Add image to cache.
-     *
-     * @param imageUrl url of image.
-     * @param response http response from page.
-     * @throws IOException image error.
-     */
-    @Throws(IOException::class)
-    fun putImageToCache(imageUrl: String, response: Response) {
-        // Initialize editor (edits the values for an entry).
-        var editor: DiskLruCache.Editor? = null
-
-        try {
-            // Get editor from md5 key.
-            val key = DiskUtil.hashKeyForDisk(imageUrl)
-            editor = diskCache.edit(key) ?: throw IOException("Unable to edit key")
-
-            // Get OutputStream and write image with Okio.
-            response.body.source().saveTo(editor.newOutputStream(0))
-
-            diskCache.flush()
-            editor.commit()
-        } finally {
-            response.body.close()
-            editor?.abortUnlessCommitted()
-        }
-    }
-
-    fun clear(): Int {
-        var deletedFiles = 0
-        cacheDir.listFiles()?.forEach {
-            if (removeFileFromCache(it.name)) {
-                deletedFiles++
+            withContext(Dispatchers.IO) {
+                json.decodeFromString(input.bufferedReader().use { it.readText() })
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logcat(LogPriority.WARN, e) { "Failed to read page list from cache" }
+            pageLists.remove(key)
+            null
         }
-        return deletedFiles
     }
 
+    suspend fun putPageListToCache(chapter: Chapter, pages: List<Page>) {
+        try {
+            val bytes = json.encodeToString(pages).toByteArray()
+            pageLists.put(cacheKey("${chapter.mangaId}:${chapter.url}")) { it.write(bytes) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logcat(LogPriority.WARN, e) { "Failed to cache page list" }
+        }
+    }
+
+    suspend fun isImageInCache(imageUrl: String): Boolean = images.get(cacheKey(imageUrl)) != null
+
+    suspend fun getImageFile(imageUrl: String): File? = images.get(cacheKey(imageUrl))
+
+    @Throws(IOException::class)
+    suspend fun putImageToCache(imageUrl: String, response: Response): File = response.use {
+        images.put(cacheKey(imageUrl)) { output -> response.body.source().saveTo(output) }
+    }
+
+    suspend fun clear(): Int = pageLists.clear() + images.clear()
+
     /**
-     * Page lists are produced by extensions and may change when an extension is
-     * updated (for example, when a source starts filtering unwanted pages).
-     * Invalidate the shared page/image cache whenever the installed extension
-     * versions change so an old page list cannot bypass the updated source.
+     * Use a fresh namespace when extensions change their page lists or image URLs.
+     * The previous entries expire without affecting readers using the new extension.
      */
     @Synchronized
     fun invalidateIfExtensionFingerprintChanged(fingerprint: String): Boolean {
-        val marker = File(context.filesDir, EXTENSION_FINGERPRINT_FILE)
-        val previous = runCatching { marker.readText() }.getOrNull()
-        if (previous == fingerprint) return false
-
-        clear()
-        runCatching { marker.writeText(fingerprint) }
-            .onFailure { error ->
-                logcat(LogPriority.WARN, error) { "Failed to store the chapter cache extension fingerprint" }
-            }
+        val updated = DiskUtil.hashKeyForDisk(fingerprint)
+        if (cacheNamespace() == updated) return false
+        namespace = updated
+        runCatching { fingerprintFile.writeText(fingerprint) }
+            .onFailure { error -> logcat(LogPriority.WARN, error) { "Failed to store the chapter cache fingerprint" } }
         return true
     }
 
-    /**
-     * Remove file from cache.
-     *
-     * @param file name of file "md5.0".
-     * @return status of deletion for the file.
-     */
-    private fun removeFileFromCache(file: String): Boolean {
-        // Make sure we don't delete the journal file (keeps track of cache)
-        if (file == "journal" || file.startsWith("journal.")) {
-            return false
-        }
+    private fun cacheKey(value: String): String = "${cacheNamespace()}:$value"
 
-        return try {
-            // Remove the extension from the file to get the key of the cache
-            val key = file.substringBeforeLast(".")
-            // Remove file from cache
-            diskCache.remove(key)
-        } catch (e: Exception) {
-            logcat(LogPriority.WARN, e) { "Failed to remove file from cache" }
-            false
-        }
+    private fun cacheNamespace(): String = namespace ?: synchronized(this) {
+        namespace ?: DiskUtil.hashKeyForDisk(runCatching { fingerprintFile.readText() }.getOrDefault(""))
+            .also { namespace = it }
     }
 
-    private fun getKey(chapter: Chapter): String {
-        return "${chapter.mangaId}${chapter.url}"
+    private companion object {
+        const val MIB = 1024L * 1024
     }
 }
-
-/** Application cache version.  */
-private const val PARAMETER_APP_VERSION = 1
-
-/** The number of values per cache entry. Must be positive.  */
-private const val PARAMETER_VALUE_COUNT = 1
-
-/** The maximum number of bytes this cache should use to store.  */
-private const val PARAMETER_CACHE_SIZE = 100L * 1024 * 1024
-
-private const val EXTENSION_FINGERPRINT_FILE = "chapter_cache_extension_fingerprint"

@@ -42,15 +42,10 @@ class MangaRestorer(
         currentFetchWindow = fetchInterval.getWindow(now)
     }
 
-    suspend fun sortByNew(backupMangas: List<BackupManga>): List<BackupManga> {
-        val urlsBySource = handler.awaitList { mangasQueries.getAllMangaSourceAndUrl() }
-            .groupBy({ it.source }, { it.url })
-
-        return backupMangas
-            .sortedWith(
-                compareBy<BackupManga> { it.url in urlsBySource[it.source].orEmpty() }
-                    .then(compareByDescending { it.lastModifiedAt }),
-            )
+    suspend fun getExistingMatcher(): (BackupManga) -> Boolean {
+        val existing = handler.awaitList { mangasQueries.getAllMangaSourceAndUrl() }
+            .mapTo(HashSet()) { it.source to it.url }
+        return { (it.source to it.url) in existing }
     }
 
     suspend fun restoreManga(
@@ -74,6 +69,12 @@ class MangaRestorer(
                 history = backupManga.history + backupManga.brokenHistory.map { it.toBackupHistory() },
                 tracks = backupManga.tracking,
             )
+        }
+    }
+
+    suspend fun restoreBatch(entries: List<BackupManga>, categories: List<BackupCategory>) {
+        handler.await(inTransaction = true) {
+            entries.forEach { restoreManga(it, categories) }
         }
     }
 

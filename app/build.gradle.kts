@@ -205,7 +205,6 @@ dependencies {
     implementation(libs.jsoup)
 
     // Disk
-    implementation(libs.disklrucache)
     implementation(libs.unifile)
     implementation(libs.junrar)
 

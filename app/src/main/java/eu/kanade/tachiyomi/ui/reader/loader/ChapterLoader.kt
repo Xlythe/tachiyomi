@@ -29,6 +29,7 @@ class ChapterLoader(
     private val tempFileManager: UniFileTempFileManager,
     private val manga: Manga,
     private val source: Source,
+    private val isBeingRead: (ReaderChapter) -> Boolean,
 ) {
 
     /**
@@ -102,7 +103,7 @@ class ChapterLoader(
                     is Format.Epub -> EpubPageLoader(tempFileManager.createTempFile(format.file))
                 }
             }
-            source is HttpSource -> HttpPageLoader(chapter, source)
+            source is HttpSource -> HttpPageLoader(chapter, source, isBeingRead = { isBeingRead(chapter) })
             source is StubSource -> error(context.stringResource(MR.strings.source_not_installed, source.toString()))
             else -> error(context.stringResource(MR.strings.loader_not_implemented_error))
         }

@@ -43,6 +43,7 @@ class ExtensionManager(
     private val chapterCache: ChapterCache = Injekt.get(),
 ) {
 
+    @Volatile
     var isInitialized = false
         private set
 
