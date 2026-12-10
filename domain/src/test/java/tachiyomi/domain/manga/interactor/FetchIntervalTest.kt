@@ -2,10 +2,12 @@ package tachiyomi.domain.manga.interactor
 
 import io.kotest.matchers.shouldBe
 import io.mockk.mockk
+import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.parallel.Execution
 import org.junit.jupiter.api.parallel.ExecutionMode
 import tachiyomi.domain.chapter.model.Chapter
+import tachiyomi.domain.manga.model.Manga
 import java.time.ZoneOffset
 import java.time.ZonedDateTime
 import kotlin.time.Duration
@@ -26,6 +28,17 @@ class FetchIntervalTest {
     )
 
     private val fetchInterval = FetchInterval(mockk())
+
+    @Test
+    fun `fixed weekly intervals predict a date after the last release`(): Unit = runBlocking {
+        val now = testTime.plusDays(2)
+        val manga = Manga.create().copy(fetchInterval = -7, lastUpdate = testTime.toInstant().toEpochMilli())
+
+        val update = fetchInterval.toMangaUpdate(manga, now, fetchInterval.getWindow(now))
+
+        update.fetchInterval shouldBe -7
+        update.nextUpdate shouldBe testTime.plusDays(7).toInstant().toEpochMilli()
+    }
 
     @Test
     fun `returns default interval of 7 days when not enough distinct days`() {

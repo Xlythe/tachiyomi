@@ -29,11 +29,7 @@ internal class RecentUpdatesChecker(
         now: Instant = Instant.now(),
         fetchPage: suspend (Int) -> MangasPage,
     ): RecentUpdatesScanResult {
-        val normalizedLibraryManga = libraryManga.mapNotNull { manga ->
-            val normalizedUrl = normalizeMangaUrl(manga.mangaUrl)
-            manga.copy(mangaUrl = normalizedUrl).takeIf { normalizedUrl.isNotEmpty() }
-        }
-        val hasUnidentifiableLibraryManga = normalizedLibraryManga.size != libraryManga.size
+        val hasUnidentifiableLibraryManga = libraryManga.any { normalizeMangaUrl(it.mangaUrl).isEmpty() }
         val previousUrls = previous?.mangaUrls
             .orEmpty()
             .asSequence()
@@ -48,20 +44,11 @@ internal class RecentUpdatesChecker(
             checkpointAge <= maxCheckpointAge
 
         if (!canFilter) {
-            val firstPage = fetchPageOrNull(1, fetchPage)
-                ?: return RecentUpdatesScanResult.fullUpdate()
-            val observedUrls = firstPage.normalizedUrls()
-            return RecentUpdatesScanResult.fullUpdate(
-                checkpoint = observedUrls.toCheckpointOrNull(now, normalizedLibraryManga),
-                pagesScanned = 1,
-            )
+            return RecentUpdatesScanResult.fullUpdate()
         }
 
         val observedUrls = linkedSetOf<String>()
         val overlappingUrls = mutableSetOf<String>()
-        val newlyEligibleUrls = normalizedLibraryManga
-            .filterNot { it in previous.orEmptyLibraryManga() }
-            .mapTo(mutableSetOf(), RecentUpdatesLibraryManga::mangaUrl)
         var pagesScanned = 0
 
         for (pageNumber in 1..maxPages) {
@@ -78,8 +65,8 @@ internal class RecentUpdatesChecker(
 
             if (overlappingUrls.size >= overlapThreshold) {
                 return RecentUpdatesScanResult(
-                    mangaUrls = observedUrls + newlyEligibleUrls,
-                    checkpoint = observedUrls.toCheckpointOrNull(now, normalizedLibraryManga),
+                    mangaUrls = observedUrls,
+                    checkpoint = observedUrls.toCheckpointOrNull(now),
                     pagesScanned = pageNumber,
                 )
             }
@@ -89,10 +76,16 @@ internal class RecentUpdatesChecker(
 
         // The feed may have rolled past the old markers or may not be a complete latest feed.
         // In either case, filtering would risk missing updates.
-        return RecentUpdatesScanResult.fullUpdate(
-            checkpoint = observedUrls.toCheckpointOrNull(now, normalizedLibraryManga),
-            pagesScanned = pagesScanned,
-        )
+        return RecentUpdatesScanResult.fullUpdate(pagesScanned = pagesScanned)
+    }
+
+    /** Capture the feed before a charging sweep so releases during the sweep can be found later. */
+    suspend fun baseline(
+        now: Instant = Instant.now(),
+        fetchPage: suspend (Int) -> MangasPage,
+    ): RecentUpdatesCheckpoint? {
+        val urls = fetchPageOrNull(1, fetchPage)?.normalizedUrls() ?: return null
+        return urls.toCheckpointOrNull(now)
     }
 
     private suspend fun fetchPageOrNull(
@@ -114,15 +107,11 @@ internal class RecentUpdatesChecker(
         }
     }
 
-    private fun Collection<String>.toCheckpointOrNull(
-        now: Instant,
-        libraryManga: Collection<RecentUpdatesLibraryManga>,
-    ): RecentUpdatesCheckpoint? {
-        if (isEmpty()) return null
+    private fun Collection<String>.toCheckpointOrNull(now: Instant): RecentUpdatesCheckpoint? {
+        if (size < overlapThreshold) return null
         return RecentUpdatesCheckpoint(
             checkedAt = now,
             mangaUrls = take(maxCheckpointEntries),
-            libraryManga = libraryManga.toList(),
         )
     }
 
@@ -148,11 +137,10 @@ internal data class RecentUpdatesScanResult(
 
     companion object {
         fun fullUpdate(
-            checkpoint: RecentUpdatesCheckpoint? = null,
             pagesScanned: Int = 0,
         ) = RecentUpdatesScanResult(
             mangaUrls = null,
-            checkpoint = checkpoint,
+            checkpoint = null,
             pagesScanned = pagesScanned,
         )
     }
@@ -171,10 +159,6 @@ internal data class RecentUpdatesLibraryManga(
     val id: Long,
     val mangaUrl: String,
 )
-
-private fun RecentUpdatesCheckpoint?.orEmptyLibraryManga(): Set<RecentUpdatesLibraryManga> {
-    return this?.libraryManga.orEmpty().toSet()
-}
 
 internal class RecentUpdatesCheckpointStore(
     private val libraryPreferences: LibraryPreferences,

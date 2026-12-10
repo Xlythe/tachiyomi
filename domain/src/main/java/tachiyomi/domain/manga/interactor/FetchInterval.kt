@@ -103,11 +103,10 @@ class FetchInterval(
             .toLocalDate()
             .atStartOfDay()
         val timeSinceLatest = ChronoUnit.DAYS.between(latestDate, dateTime).toInt()
-        val cycle = timeSinceLatest.floorDiv(
-            interval.absoluteValue.takeIf { interval < 0 }
-                ?: increaseInterval(interval, timeSinceLatest, increaseWhenOver = 10),
-        )
-        return latestDate.plusDays((cycle + 1) * interval.toLong()).toEpochSecond(dateTime.offset) * 1000
+        val days = interval.absoluteValue.takeIf { interval < 0 }
+            ?: increaseInterval(interval, timeSinceLatest, increaseWhenOver = 10)
+        val cycle = timeSinceLatest.floorDiv(days)
+        return latestDate.plusDays((cycle + 1) * days.toLong()).atZone(dateTime.zone).toInstant().toEpochMilli()
     }
 
     private fun increaseInterval(delta: Int, timeSinceLatest: Int, increaseWhenOver: Int): Int {

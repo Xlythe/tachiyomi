@@ -50,6 +50,7 @@ class SyncChaptersWithSource(
         source: Source,
         manualFetch: Boolean = false,
         fetchWindow: Pair<Long, Long> = Pair(0, 0),
+        beforeAddingChapters: suspend () -> Unit = {},
     ): List<Chapter> {
         if (rawSourceChapters.isEmpty() && !source.isLocal()) {
             throw NoChaptersException()
@@ -68,14 +69,12 @@ class SyncChaptersWithSource(
             }
 
         val dbChapters = getChaptersByMangaId.await(manga.id)
+        val dbChaptersByUrl = dbChapters.asReversed().associateBy { it.url }
+        val sourceUrls = sourceChapters.mapTo(HashSet()) { it.url }
 
         val newChapters = mutableListOf<Chapter>()
         val updatedChapters = mutableListOf<Chapter>()
-        val removedChapters = dbChapters.filterNot { dbChapter ->
-            sourceChapters.any { sourceChapter ->
-                dbChapter.url == sourceChapter.url
-            }
-        }
+        val removedChapters = dbChapters.filterNot { it.url in sourceUrls }
 
         // Used to not set upload date of older chapters
         // to a higher value than newer chapters
@@ -95,7 +94,7 @@ class SyncChaptersWithSource(
             val chapterNumber = ChapterRecognition.parseChapterNumber(manga.title, chapter.name, chapter.chapterNumber)
             chapter = chapter.copy(chapterNumber = chapterNumber)
 
-            val dbChapter = dbChapters.find { it.url == chapter.url }
+            val dbChapter = dbChaptersByUrl[chapter.url]
 
             if (dbChapter == null) {
                 val toAddChapter = if (chapter.dateUpload == 0L) {
@@ -180,6 +179,10 @@ class SyncChaptersWithSource(
             chapter
         }
 
+        if (updatedToAdd.size > reAdded.size) {
+            beforeAddingChapters()
+        }
+
         if (removedChapters.isNotEmpty()) {
             val toDeleteIds = removedChapters.map { it.id }
             chapterRepository.removeChaptersWithIds(toDeleteIds)
@@ -193,18 +196,19 @@ class SyncChaptersWithSource(
             val chapterUpdates = updatedChapters.map { it.toChapterUpdate() }
             updateChapter.awaitAll(chapterUpdates)
         }
-        updateManga.awaitUpdateFetchInterval(manga, now, fetchWindow)
-
-        // Set this manga as updated since chapters were changed
-        // Note that last_update actually represents last time the chapter list changed at all
-        updateManga.awaitUpdateLastUpdate(manga.id)
-
         val reAddedUrls = reAdded.map { it.url }.toHashSet()
 
         val excludedScanlators = getExcludedScanlators.await(manga.id).toHashSet()
 
-        return updatedToAdd.filterNot {
+        val newReleases = updatedToAdd.filterNot {
             it.url in reAddedUrls || it.scanlator in excludedScanlators
         }
+        val forPrediction = if (newReleases.isEmpty()) manga else manga.copy(lastUpdate = nowMillis, nextUpdate = 0)
+        updateManga.awaitUpdateFetchInterval(forPrediction, now, fetchWindow)
+
+        // last_update represents the last time the chapter list changed.
+        updateManga.awaitUpdateLastUpdate(manga.id)
+
+        return newReleases
     }
 }

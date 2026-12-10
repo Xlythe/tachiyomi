@@ -16,7 +16,7 @@ internal class RecentUpdatesCheckerTest {
     private val now = Instant.parse("2026-08-20T12:00:00Z")
 
     @Test
-    fun `first scan seeds one page and requires a full update`(): Unit = runBlocking {
+    fun `first scan defers without fetching the feed`(): Unit = runBlocking {
         val requestedPages = mutableListOf<Int>()
 
         val result = RecentUpdatesChecker().scan(
@@ -29,10 +29,23 @@ internal class RecentUpdatesCheckerTest {
         }
 
         result.requiresFullUpdate shouldBe true
-        result.pagesScanned shouldBe 1
+        result.pagesScanned shouldBe 0
+        requestedPages shouldBe emptyList<Int>()
+        result.checkpoint shouldBe null
+    }
+
+    @Test
+    fun `charging baseline records the first feed page`(): Unit = runBlocking {
+        val requestedPages = mutableListOf<Int>()
+
+        val baseline = RecentUpdatesChecker().baseline(now) { page ->
+            requestedPages += page
+            page(hasNextPage = true, " /series/1/ ", "/series/2")
+        }
+
         requestedPages shouldContainExactly listOf(1)
-        result.checkpoint?.mangaUrls shouldContainExactly listOf("/series/1", "/series/2")
-        result.checkpoint?.libraryManga shouldContainExactly libraryManga(1L to "/library/1")
+        baseline?.checkedAt shouldBe now
+        baseline?.mangaUrls shouldContainExactly listOf("/series/1", "/series/2")
     }
 
     @Test
@@ -66,7 +79,7 @@ internal class RecentUpdatesCheckerTest {
         result.mangaUrls.orEmpty() shouldContain "/series/b"
         result.mangaUrls.orEmpty() shouldContain "/series/new"
         result.mangaUrls.orEmpty() shouldContain "/series/c"
-        result.mangaUrls.orEmpty() shouldContain "/series/newly-eligible"
+        result.mangaUrls.orEmpty().contains("/series/newly-eligible") shouldBe false
     }
 
     @Test
@@ -94,7 +107,7 @@ internal class RecentUpdatesCheckerTest {
     }
 
     @Test
-    fun `stale checkpoint seeds one page and requires a full update`(): Unit = runBlocking {
+    fun `stale checkpoint defers without fetching the feed`(): Unit = runBlocking {
         val previous = checkpoint(
             age = RecentUpdatesChecker.MAX_CHECKPOINT_AGE.plusMinutes(1),
             mangaUrls = listOf("/series/a", "/series/b"),
@@ -111,7 +124,8 @@ internal class RecentUpdatesCheckerTest {
         }
 
         result.requiresFullUpdate shouldBe true
-        requestedPages shouldContainExactly listOf(1)
+        requestedPages shouldBe emptyList<Int>()
+        result.checkpoint shouldBe null
     }
 
     @Test
@@ -131,7 +145,7 @@ internal class RecentUpdatesCheckerTest {
 
         result.requiresFullUpdate shouldBe true
         result.pagesScanned shouldBe 2
-        result.checkpoint?.mangaUrls shouldContainExactly listOf("/new/1", "/new/2")
+        result.checkpoint shouldBe null
     }
 
     @Test
@@ -150,7 +164,7 @@ internal class RecentUpdatesCheckerTest {
         }
 
         result.requiresFullUpdate shouldBe true
-        result.pagesScanned shouldBe 1
+        result.pagesScanned shouldBe 0
     }
 
     @Test

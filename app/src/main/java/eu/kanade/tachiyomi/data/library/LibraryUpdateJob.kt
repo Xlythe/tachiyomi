@@ -2,7 +2,9 @@ package eu.kanade.tachiyomi.data.library
 
 import android.content.Context
 import android.content.pm.ServiceInfo
+import android.os.BatteryManager
 import android.os.Build
+import android.os.SystemClock
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
@@ -34,12 +36,15 @@ import eu.kanade.tachiyomi.util.system.isRunning
 import eu.kanade.tachiyomi.util.system.setForegroundSafely
 import eu.kanade.tachiyomi.util.system.workManager
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import logcat.LogPriority
 import tachiyomi.core.i18n.stringResource
@@ -71,6 +76,8 @@ import tachiyomi.i18n.MR
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.io.File
+import java.io.IOException
+import java.time.Duration
 import java.time.Instant
 import java.time.ZonedDateTime
 import java.util.concurrent.CopyOnWriteArrayList
@@ -93,7 +100,9 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
     private val syncChaptersWithSource: SyncChaptersWithSource = Injekt.get()
     private val getChaptersByMangaId: GetChaptersByMangaId = Injekt.get()
     private val fetchInterval: FetchInterval = Injekt.get()
-    private val recentUpdatesChecker = RecentUpdatesChecker()
+    private val recentUpdatesChecker = RecentUpdatesChecker(
+        maxCheckpointAge = Duration.ofHours(maxOf(24L, libraryPreferences.autoUpdateInterval().get() * 2L)),
+    )
     private val recentUpdatesCheckpointStore = RecentUpdatesCheckpointStore(
         libraryPreferences = libraryPreferences,
         json = Injekt.get<Json>(),
@@ -103,42 +112,41 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
 
     private var mangaToUpdate: List<LibraryManga> = mutableListOf()
 
-    override suspend fun doWork(): Result {
-        if (tags.contains(WORK_NAME_AUTO)) {
-            val preferences = Injekt.get<LibraryPreferences>()
-            val restrictions = preferences.autoUpdateDeviceRestrictions().get()
-            if ((DEVICE_ONLY_ON_WIFI in restrictions) && !context.isConnectedToWifi()) {
-                return Result.retry()
-            }
-
-            // Find a running manual worker. If exists, try again later
-            if (context.workManager.isRunning(WORK_NAME_MANUAL)) {
-                return Result.retry()
-            }
+    override suspend fun doWork(): Result = withIOContext {
+        val automatic = WORK_NAME_AUTO in tags
+        val mode = if (WORK_NAME_FULL in tags) LibraryUpdateMode.FULL else LibraryUpdateMode.RECENT
+        val restrictions = libraryPreferences.autoUpdateDeviceRestrictions().get()
+        if (automatic && DEVICE_ONLY_ON_WIFI in restrictions && !context.isConnectedToWifi()) {
+            return@withIOContext Result.retry()
+        }
+        if (!mode.canRun(isCharging(context)) || !updateLock.tryLock()) {
+            return@withIOContext Result.retry()
         }
 
-        setForegroundSafely()
-
-        libraryPreferences.lastUpdatedTimestamp().set(Instant.now().toEpochMilli())
-
-        val categoryId = inputData.getLong(KEY_CATEGORY, -1L)
-        addMangaToQueue(categoryId)
-
-        return withIOContext {
-            try {
-                updateChapterList()
-                Result.success()
-            } catch (e: Exception) {
-                if (e is CancellationException) {
-                    // Assume success although cancelled
-                    Result.success()
-                } else {
-                    logcat(LogPriority.ERROR, e)
-                    Result.failure()
-                }
-            } finally {
-                notifier.cancelProgressNotification()
+        val showProgress = !automatic || mode == LibraryUpdateMode.FULL
+        try {
+            if (showProgress) setForegroundSafely()
+            val categoryId = inputData.getLong(KEY_CATEGORY, -1L)
+            addMangaToQueue(categoryId, mode)
+            val deadline = if (mode == LibraryUpdateMode.RECENT) {
+                SystemClock.elapsedRealtime() + RECENT_BUDGET_MILLIS
+            } else {
+                Long.MAX_VALUE
             }
+            logcat(LogPriority.INFO) { "Library update: ${mode.name}, ${mangaToUpdate.size} eligible entries" }
+            libraryPreferences.lastUpdatedTimestamp().set(Instant.now().toEpochMilli())
+            updateChapterList(mode, deadline, categoryId == -1L, showProgress)
+            Result.success()
+        } catch (_: ChargingRequiredException) {
+            Result.retry()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logcat(LogPriority.ERROR, e) { "Library update failed" }
+            Result.failure()
+        } finally {
+            if (showProgress) notifier.cancelProgressNotification()
+            updateLock.unlock()
         }
     }
 
@@ -160,7 +168,7 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
      *
      * @param categoryId the ID of the category to update, or -1 if no category specified.
      */
-    private suspend fun addMangaToQueue(categoryId: Long) {
+    private suspend fun addMangaToQueue(categoryId: Long, mode: LibraryUpdateMode) {
         val libraryManga = getLibraryManga.await()
 
         val listToUpdate = if (categoryId != -1L) {
@@ -214,7 +222,9 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
                         false
                     }
 
-                    MANGA_OUTSIDE_RELEASE_PERIOD in restrictions && it.manga.nextUpdate > fetchWindowUpperBound -> {
+                    mode == LibraryUpdateMode.FULL &&
+                        MANGA_OUTSIDE_RELEASE_PERIOD in restrictions &&
+                        it.manga.nextUpdate > fetchWindowUpperBound -> {
                         skippedUpdates.add(
                             it.manga to context.stringResource(MR.strings.skipped_reason_not_in_release_period),
                         )
@@ -259,88 +269,106 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
      *
      * @return an observable delivering the progress of each update.
      */
-    private suspend fun updateChapterList() {
-        val semaphore = Semaphore(5)
+    private suspend fun updateChapterList(
+        mode: LibraryUpdateMode,
+        deadline: Long,
+        wholeLibrary: Boolean,
+        showProgress: Boolean,
+    ) {
+        val isFull = mode == LibraryUpdateMode.FULL
+        val semaphore = Semaphore(if (isFull) 5 else 2)
         val progressCount = AtomicInteger(0)
-        val currentlyUpdatingManga = CopyOnWriteArrayList<Manga>()
+        val updatingManga = CopyOnWriteArrayList<Manga>()
         val newUpdates = CopyOnWriteArrayList<Pair<Manga, Array<Chapter>>>()
         val failedUpdates = CopyOnWriteArrayList<Pair<Manga, String?>>()
         val hasDownloads = AtomicBoolean(false)
+        val newUpdatesCount = libraryPreferences.newUpdatesCount()
         val fetchWindow = fetchInterval.getWindow(ZonedDateTime.now())
-        val recentUpdatesScans = scanRecentUpdatesBySource()
 
-        if (recentUpdatesScans.isNotEmpty()) {
-            val originalQueueSize = mangaToUpdate.size
-            mangaToUpdate = mangaToUpdate.filter { libraryManga ->
-                val scan = recentUpdatesScans[libraryManga.manga.source] ?: return@filter true
-                scan.requiresFullUpdate ||
-                    RecentUpdatesChecker.normalizeMangaUrl(libraryManga.manga.url) in scan.mangaUrls.orEmpty()
-            }
-            logcat(LogPriority.INFO) {
-                "Latest-feed scan selected ${mangaToUpdate.size} of $originalQueueSize library manga"
-            }
-
-            val queuedSourceIds = mangaToUpdate.mapTo(mutableSetOf()) { it.manga.source }
-            recentUpdatesScans
-                .filterKeys { it !in queuedSourceIds }
-                .forEach { (sourceId, scan) ->
-                    scan.checkpoint?.let { recentUpdatesCheckpointStore.set(sourceId, it) }
-                }
-        }
-
-        notifier.showQueueSizeWarningNotificationIfNeeded(mangaToUpdate)
+        if (isFull) notifier.showQueueSizeWarningNotificationIfNeeded(mangaToUpdate)
 
         coroutineScope {
             mangaToUpdate.groupBy { it.manga.source }.values
-                .map { mangaInSource ->
-                    async {
+                // Mihon b8070cd starts the largest sources first so long queues overlap.
+                .sortedByDescending { it.size }
+                .map { entries ->
+                    async(start = CoroutineStart.UNDISPATCHED) {
                         semaphore.withPermit {
-                            var sourceHadFailures = false
-                            mangaInSource.forEach { libraryManga ->
-                                val manga = libraryManga.manga
-                                logcat(LogPriority.INFO, message = { "Updating ${manga.title}" })
-                                ensureActive()
-
-                                // Don't continue to update if manga is not in library
-                                if (getManga.await(manga.id)?.favorite != true) {
-                                    return@forEach
+                            ensurePowered(mode)
+                            if (SystemClock.elapsedRealtime() >= deadline) return@withPermit
+                            val sourceId = entries.first().manga.source
+                            val source = sourceManager.get(sourceId) as? CatalogueSource
+                            val libraryManga = entries.map { RecentUpdatesLibraryManga(it.manga.id, it.manga.url) }
+                            val recent = if (isFull) null else scanRecent(source, sourceId, libraryManga, deadline)
+                            if (!isFull && recent?.requiresFullUpdate != false) {
+                                logcat(LogPriority.INFO) {
+                                    "Library update deferred to charging pass for source $sourceId"
                                 }
+                                return@withPermit
+                            }
+                            val selected = if (isFull) {
+                                entries
+                            } else {
+                                val candidateUrls = recent?.mangaUrls.orEmpty()
+                                entries.filter { RecentUpdatesChecker.normalizeMangaUrl(it.manga.url) in candidateUrls }
+                            }
+                            val checkpoint = if (isFull && wholeLibrary && source?.supportsLatest == true) {
+                                withTimeoutOrNull(FEED_BUDGET_MILLIS) {
+                                    recentUpdatesChecker.baseline { source.getLatestUpdates(it) }
+                                }
+                            } else {
+                                recent?.checkpoint
+                            }
+                            logcat(LogPriority.INFO) {
+                                "Library update for source $sourceId: ${selected.size} of ${entries.size} entries"
+                            }
 
-                                withUpdateNotification(
-                                    currentlyUpdatingManga,
-                                    progressCount,
-                                    manga,
-                                ) {
+                            var sourceCompleted = true
+                            for (entry in selected) {
+                                ensureActive()
+                                ensurePowered(mode)
+                                if (SystemClock.elapsedRealtime() >= deadline) {
+                                    sourceCompleted = false
+                                    break
+                                }
+                                val manga = getManga.await(entry.manga.id)?.takeIf { it.favorite } ?: continue
+                                val update: suspend () -> Unit = {
                                     try {
-                                        val continueUnreadDownloads =
-                                            getChaptersByMangaId
-                                                .await(manga.id, applyScanlatorFilter = true)
-                                                .shouldContinueDownloadingUnreadChapters(manga, downloadManager)
-                                        val newChapters = updateManga(manga, fetchWindow)
-                                            .sortedByDescending { it.sourceOrder }
-
+                                        var continueDownloads = false
+                                        val newChapters = updateManga(
+                                            manga,
+                                            fetchWindow,
+                                            mode,
+                                            deadline,
+                                        ) { currentManga ->
+                                            continueDownloads = getChaptersByMangaId
+                                                .await(currentManga.id, applyScanlatorFilter = true)
+                                                .shouldContinueDownloadingUnreadChapters(currentManga, downloadManager)
+                                        }.sortedByDescending { it.sourceOrder }
                                         if (newChapters.isNotEmpty()) {
                                             val categoryIds = getCategories.await(manga.id).map { it.id }
-                                            if (
-                                                continueUnreadDownloads ||
+                                            if (continueDownloads ||
                                                 manga.shouldDownloadNewChapters(categoryIds, downloadPreferences)
                                             ) {
-                                                downloadChapters(manga, newChapters)
+                                                // Queue first. Start the downloader when the library update finishes.
+                                                downloadManager.downloadChapters(manga, newChapters, autoStart = false)
                                                 hasDownloads.set(true)
                                             }
-
-                                            libraryPreferences.newUpdatesCount().getAndSet { it + newChapters.size }
-
-                                            // Convert to the manga that contains new chapters
+                                            synchronized(newUpdatesCount) {
+                                                newUpdatesCount.getAndSet { it + newChapters.size }
+                                            }
                                             newUpdates.add(manga to newChapters.toTypedArray())
                                         }
-                                    } catch (e: Throwable) {
-                                        sourceHadFailures = true
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: ChargingRequiredException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        sourceCompleted = false
                                         val errorMessage = when (e) {
                                             is NoChaptersException -> context.stringResource(
                                                 MR.strings.no_chapters_error,
                                             )
-                                            // failedUpdates will already have the source, don't need to copy it into the message
                                             is SourceNotInstalledException -> context.stringResource(
                                                 MR.strings.loader_not_implemented_error,
                                             )
@@ -349,17 +377,14 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
                                         failedUpdates.add(manga to errorMessage)
                                     }
                                 }
+                                if (showProgress && isFull) {
+                                    withUpdateNotification(updatingManga, progressCount, manga, update)
+                                } else {
+                                    update()
+                                }
                             }
-
-                            if (!sourceHadFailures) {
-                                recentUpdatesScans[mangaInSource.first().manga.source]
-                                    ?.checkpoint
-                                    ?.let { checkpoint ->
-                                        recentUpdatesCheckpointStore.set(
-                                            mangaInSource.first().manga.source,
-                                            checkpoint,
-                                        )
-                                    }
+                            if (wholeLibrary && sourceCompleted && checkpoint != null) {
+                                recentUpdatesCheckpointStore.set(sourceId, checkpoint)
                             }
                         }
                     }
@@ -367,96 +392,70 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
                 .awaitAll()
         }
 
-        notifier.cancelProgressNotification()
-
         if (newUpdates.isNotEmpty()) {
             notifier.showUpdateNotifications(newUpdates)
-            if (hasDownloads.get()) {
-                downloadManager.startDownloads()
-            }
+            if (hasDownloads.get()) downloadManager.startDownloads()
         }
 
         if (failedUpdates.isNotEmpty()) {
             val errorFile = writeErrorFile(failedUpdates)
-            notifier.showUpdateErrorNotification(
-                failedUpdates.size,
-                errorFile.getUriCompat(context),
-            )
+            notifier.showUpdateErrorNotification(failedUpdates.size, errorFile.getUriCompat(context))
         }
     }
 
-    private suspend fun scanRecentUpdatesBySource(): Map<Long, RecentUpdatesScanResult> {
-        if (WORK_NAME_AUTO !in tags) return emptyMap()
-
-        val semaphore = Semaphore(5)
-        return coroutineScope {
-            mangaToUpdate
-                .groupBy { it.manga.source }
-                .mapNotNull { (sourceId, mangaInSource) ->
-                    val source = sourceManager.get(sourceId) as? CatalogueSource
-                    if (source?.supportsLatest != true) return@mapNotNull null
-
-                    async {
-                        semaphore.withPermit {
-                            val libraryManga = mangaInSource.map { item ->
-                                RecentUpdatesLibraryManga(
-                                    id = item.manga.id,
-                                    mangaUrl = RecentUpdatesChecker.normalizeMangaUrl(item.manga.url),
-                                )
-                            }
-                            val scan = recentUpdatesChecker.scan(
-                                previous = recentUpdatesCheckpointStore.get(sourceId),
-                                libraryManga = libraryManga,
-                            ) { page ->
-                                source.getLatestUpdates(page)
-                            }
-                            logcat(LogPriority.INFO) {
-                                val mode = if (scan.requiresFullUpdate) "full" else "filtered"
-                                "Latest-feed scan for ${source.name}: $mode update after ${scan.pagesScanned} page(s)"
-                            }
-                            sourceId to scan
-                        }
-                    }
-                }
-                .awaitAll()
-                .toMap()
+    private suspend fun scanRecent(
+        source: CatalogueSource?,
+        sourceId: Long,
+        libraryManga: List<RecentUpdatesLibraryManga>,
+        deadline: Long,
+    ): RecentUpdatesScanResult? {
+        if (source?.supportsLatest != true) return null
+        val budget = minOf(FEED_BUDGET_MILLIS, deadline - SystemClock.elapsedRealtime())
+        return withTimeoutOrNull(budget) {
+            recentUpdatesChecker.scan(recentUpdatesCheckpointStore.get(sourceId), libraryManga) { page ->
+                source.getLatestUpdates(page)
+            }
         }
     }
 
-    private fun downloadChapters(manga: Manga, chapters: List<Chapter>) {
-        downloadManager.downloadChapters(manga, chapters, true)
-    }
-
-    /**
-     * Updates the chapters for the given manga and adds them to the database.
-     *
-     * @param manga the manga to update.
-     * @return a pair of the inserted and removed chapters.
-     */
-    private suspend fun updateManga(manga: Manga, fetchWindow: Pair<Long, Long>): List<Chapter> {
+    private suspend fun updateManga(
+        manga: Manga,
+        fetchWindow: Pair<Long, Long>,
+        mode: LibraryUpdateMode,
+        deadline: Long,
+        beforeAddingChapters: suspend (Manga) -> Unit,
+    ): List<Chapter> {
         val source = sourceManager.getOrStub(manga.source)
 
-        // Update manga metadata if needed
         if (libraryPreferences.autoUpdateMetadata().get()) {
-            val networkManga = source.getMangaDetails(manga.toSManga())
-            updateManga.awaitUpdateFromSource(
-                manga,
-                networkManga,
-                manualFetch = false,
-                coverCache,
-            ) { oldTitle, newTitle ->
+            val remote = fetch(mode, deadline) { source.getMangaDetails(manga.toSManga()) }
+            updateManga.awaitUpdateFromSource(manga, remote, manualFetch = false, coverCache) { oldTitle, newTitle ->
                 downloadManager.renameManga(source, oldTitle, newTitle)
             }
         }
 
-        val chapters = source.getChapterList(manga.toSManga())
+        val chapters = fetch(mode, deadline) { source.getChapterList(manga.toSManga()) }
 
-        // Get manga from database to account for if it was removed during the update and
-        // to get latest data so it doesn't get overwritten later on
-        val dbManga = getManga.await(manga.id)?.takeIf { it.favorite } ?: return emptyList()
-
-        return syncChaptersWithSource.await(chapters, dbManga, source, false, fetchWindow)
+        // Re-read the entry in case the user changed or removed it while the request was running.
+        val current = getManga.await(manga.id)?.takeIf { it.favorite } ?: return emptyList()
+        return syncChaptersWithSource.await(chapters, current, source, false, fetchWindow) {
+            beforeAddingChapters(current)
+        }
     }
+
+    private suspend fun <T : Any> fetch(mode: LibraryUpdateMode, deadline: Long, block: suspend () -> T): T {
+        ensurePowered(mode)
+        val requestLimit = if (mode == LibraryUpdateMode.FULL) 60_000L else 25_000L
+        val remaining = deadline - SystemClock.elapsedRealtime()
+        return withTimeoutOrNull(minOf(requestLimit, remaining)) { block() }
+            ?: throw IOException("Library update request timed out")
+    }
+
+    private fun ensurePowered(mode: LibraryUpdateMode) {
+        if (mode == LibraryUpdateMode.FULL && !isCharging(context)) throw ChargingRequiredException()
+    }
+
+    private class ChargingRequiredException : Exception()
 
     private suspend fun withUpdateNotification(
         updatingManga: CopyOnWriteArrayList<Manga>,
@@ -520,10 +519,15 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
         private const val TAG = "LibraryUpdate"
         private const val WORK_NAME_AUTO = "LibraryUpdate-auto"
         private const val WORK_NAME_MANUAL = "LibraryUpdate-manual"
+        private const val WORK_NAME_FULL = "LibraryUpdate-charging"
+        private const val RECENT_BUDGET_MILLIS = 90_000L
+        private const val FEED_BUDGET_MILLIS = 25_000L
+        private val updateLock = Mutex()
+
+        private fun isCharging(context: Context): Boolean =
+            context.getSystemService(BatteryManager::class.java)?.isCharging == true
 
         private const val ERROR_LOG_HELP_URL = "https://tachiyomi.org/docs/guides/troubleshooting/"
-
-        private const val MANGA_PER_SOURCE_QUEUE_WARNING_THRESHOLD = 60
 
         /**
          * Key for category to update.
@@ -562,13 +566,32 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
                     .setBackoffCriteria(BackoffPolicy.LINEAR, 10, TimeUnit.MINUTES)
                     .build()
 
-                context.workManager.enqueueUniquePeriodicWork(
-                    WORK_NAME_AUTO,
+                val workManager = context.workManager
+                workManager.enqueueUniquePeriodicWork(WORK_NAME_AUTO, ExistingPeriodicWorkPolicy.UPDATE, request)
+                val chargingRequest = PeriodicWorkRequestBuilder<LibraryUpdateJob>(
+                    LibraryUpdateMode.chargingIntervalHours(interval),
+                    TimeUnit.HOURS,
+                )
+                    .addTag(TAG)
+                    .addTag(WORK_NAME_AUTO)
+                    .addTag(WORK_NAME_FULL)
+                    .setConstraints(
+                        Constraints.Builder()
+                            .setRequiresCharging(true)
+                            .setRequiresBatteryNotLow(true)
+                            .setRequiredNetworkType(constraints.requiredNetworkType)
+                            .build(),
+                    )
+                    .setBackoffCriteria(BackoffPolicy.LINEAR, 10, TimeUnit.MINUTES)
+                    .build()
+                workManager.enqueueUniquePeriodicWork(
+                    WORK_NAME_FULL,
                     ExistingPeriodicWorkPolicy.UPDATE,
-                    request,
+                    chargingRequest,
                 )
             } else {
                 context.workManager.cancelUniqueWork(WORK_NAME_AUTO)
+                context.workManager.cancelUniqueWork(WORK_NAME_FULL)
             }
         }
 
@@ -589,6 +612,12 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
                 .addTag(TAG)
                 .addTag(WORK_NAME_MANUAL)
                 .setInputData(inputData)
+                .apply {
+                    if (LibraryUpdateMode.forManualRefresh(isCharging(context)) == LibraryUpdateMode.FULL) {
+                        addTag(WORK_NAME_FULL)
+                        setConstraints(Constraints.Builder().setRequiresCharging(true).build())
+                    }
+                }
                 .build()
             wm.enqueueUniqueWork(WORK_NAME_MANUAL, ExistingWorkPolicy.KEEP, request)
 
