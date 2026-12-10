@@ -164,6 +164,12 @@ class DownloadCache(
         return inventory.manga(series(manga))?.chapterDirs?.size ?: 0
     }
 
+    fun getDownloadCounts(manga: Iterable<Manga>): Map<Long, Int> {
+        renewCache()
+        val snapshot = inventory
+        return manga.associate { it.id to (snapshot.manga(series(it))?.chapterDirs?.size ?: 0) }
+    }
+
     /** The open series gets its own storage check even while another series is being scanned. */
     fun prioritizeManga(manga: Manga): Job? {
         renewCache()

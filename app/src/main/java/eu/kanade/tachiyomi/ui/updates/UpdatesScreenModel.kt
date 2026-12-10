@@ -31,9 +31,12 @@ import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.plus
 import logcat.LogPriority
+import tachiyomi.core.util.lang.SubscriberGate
 import tachiyomi.core.util.lang.launchIO
 import tachiyomi.core.util.lang.launchNonCancellable
+import tachiyomi.core.util.lang.pausedWhileHidden
 import tachiyomi.core.util.system.logcat
 import tachiyomi.domain.chapter.interactor.GetChapter
 import tachiyomi.domain.chapter.interactor.UpdateChapter
@@ -61,6 +64,8 @@ class UpdatesScreenModel(
     val snackbarHostState: SnackbarHostState = SnackbarHostState(),
 ) : StateScreenModel<UpdatesScreenModel.State>(State()) {
 
+    val subscriberGate = SubscriberGate()
+
     private val _events: Channel<Event> = Channel(Int.MAX_VALUE)
     val events: Flow<Event> = _events.receiveAsFlow()
 
@@ -71,14 +76,14 @@ class UpdatesScreenModel(
     private val selectedChapterIds: HashSet<Long> = HashSet()
 
     init {
-        screenModelScope.launchIO {
+        (screenModelScope + subscriberGate).launchIO {
             // Set date limit for recent chapters
             val limit = ZonedDateTime.now().minusMonths(3).toInstant()
 
             combine(
                 getUpdates.subscribe(limit).distinctUntilChanged(),
-                downloadCache.changes,
-                downloadManager.queueState,
+                downloadCache.changes.pausedWhileHidden(),
+                downloadManager.queueState.pausedWhileHidden(),
             ) { updates, _, _ -> updates }
                 .catch {
                     logcat(LogPriority.ERROR, it)

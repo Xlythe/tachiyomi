@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import logcat.LogPriority
+import tachiyomi.core.util.lang.SubscriberGate
 import tachiyomi.core.util.lang.launchIO
 import tachiyomi.core.util.lang.withIOContext
 import tachiyomi.core.util.system.logcat
@@ -36,11 +37,13 @@ class HistoryScreenModel(
     private val removeHistory: RemoveHistory = Injekt.get(),
 ) : StateScreenModel<HistoryScreenModel.State>(State()) {
 
+    val subscriberGate = SubscriberGate()
+
     private val _events: Channel<Event> = Channel(Channel.UNLIMITED)
     val events: Flow<Event> = _events.receiveAsFlow()
 
     init {
-        screenModelScope.launch {
+        screenModelScope.launch(subscriberGate) {
             state.map { it.searchQuery }
                 .distinctUntilChanged()
                 .flatMapLatest { query ->

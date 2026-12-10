@@ -44,11 +44,14 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.plus
 import tachiyomi.core.preference.CheckboxState
 import tachiyomi.core.preference.TriState
+import tachiyomi.core.util.lang.SubscriberGate
 import tachiyomi.core.util.lang.compareToWithCollator
 import tachiyomi.core.util.lang.launchIO
 import tachiyomi.core.util.lang.launchNonCancellable
+import tachiyomi.core.util.lang.pausedWhileHidden
 import tachiyomi.core.util.lang.withIOContext
 import tachiyomi.domain.category.interactor.GetCategories
 import tachiyomi.domain.category.interactor.SetMangaCategories
@@ -96,6 +99,8 @@ class LibraryScreenModel(
     private val trackerManager: TrackerManager = Injekt.get(),
 ) : StateScreenModel<LibraryScreenModel.State>(State()) {
 
+    val subscriberGate = SubscriberGate()
+
     var activeCategoryIndex: Int by libraryPreferences.lastUsedCategory().asState(screenModelScope)
 
     init {
@@ -107,7 +112,7 @@ class LibraryScreenModel(
             .distinctUntilChanged()
             .flatMapLatest { needed -> if (needed) getTracksPerManga.subscribe() else flowOf(emptyMap()) }
 
-        screenModelScope.launchIO {
+        (screenModelScope + subscriberGate).launchIO {
             combine(
                 state.map { it.searchQuery }.distinctUntilChanged().debounce(SEARCH_DEBOUNCE_MILLIS),
                 getLibraryFlow(),
@@ -201,11 +206,17 @@ class LibraryScreenModel(
         val includedTracks = loggedInTrackers.mapNotNull { if (it.value == TriState.ENABLED_IS) it.key else null }
         val trackFiltersIsIgnored = includedTracks.isEmpty() && excludedTracks.isEmpty()
 
+        val filteredDownloadCounts = if (filterDownloaded != TriState.DISABLED && !prefs.downloadBadge) {
+            val manga = values.asSequence().flatten().map { it.libraryManga.manga }.distinctBy { it.id }
+            downloadCache.getDownloadCounts(manga.asIterable())
+        } else {
+            emptyMap()
+        }
         val filterFnDownloaded: (LibraryItem) -> Boolean = {
             applyFilter(filterDownloaded) {
                 it.libraryManga.manga.isLocal() ||
                     it.downloadCount > 0 ||
-                    downloadManager.getDownloadCount(it.libraryManga.manga) > 0
+                    (filteredDownloadCounts[it.libraryManga.id] ?: 0) > 0
             }
         }
 
@@ -265,7 +276,7 @@ class LibraryScreenModel(
         trackMap: Map<Long, List<Track>>,
     ): LibraryMap {
         val sortAlphabetically: (LibraryItem, LibraryItem) -> Int = { i1, i2 ->
-            i1.libraryManga.manga.title.lowercase().compareToWithCollator(i2.libraryManga.manga.title.lowercase())
+            i1.libraryManga.manga.title.compareToWithCollator(i2.libraryManga.manga.title)
         }
 
         val defaultTrackerScoreSortValue = -1.0
@@ -371,18 +382,20 @@ class LibraryScreenModel(
         val libraryMangasFlow = combine(
             getLibraryManga.subscribe(),
             getLibraryItemPreferencesFlow(),
-            downloadCache.changes,
+            downloadCache.changes.pausedWhileHidden(),
         ) { libraryMangaList, prefs, _ ->
+            val downloadCounts = if (prefs.downloadBadge) {
+                val manga = libraryMangaList.asSequence().map { it.manga }.distinctBy { it.id }
+                downloadCache.getDownloadCounts(manga.asIterable())
+            } else {
+                emptyMap()
+            }
             libraryMangaList
                 .map { libraryManga ->
                     // Display mode based on user preference: take it from global library setting or category
                     LibraryItem(
                         libraryManga,
-                        downloadCount = if (prefs.downloadBadge) {
-                            downloadManager.getDownloadCount(libraryManga.manga).toLong()
-                        } else {
-                            0
-                        },
+                        downloadCount = downloadCounts[libraryManga.manga.id]?.toLong() ?: 0,
                         unreadCount = libraryManga.unreadCount,
                         isLocal = if (prefs.localBadge) libraryManga.manga.isLocal() else false,
                         sourceLanguage = if (prefs.languageBadge) {
