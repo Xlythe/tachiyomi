@@ -211,6 +211,7 @@ private fun SqlDriver.repairInterimCustomTitleMigration() {
             LEFT JOIN history
             ON chapters._id = history.chapter_id
             WHERE excluded_scanlators.scanlator IS NULL
+            AND chapters.manga_id IN (SELECT _id FROM mangas WHERE favorite = 1)
             GROUP BY chapters.manga_id
         ) AS C
         ON M._id = C.manga_id
