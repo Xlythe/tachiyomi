@@ -24,17 +24,24 @@ internal class ReaderBundledSpam(assets: AssetManager) {
                 rule.getInt("removeBottom"),
                 rule.getBoolean("hide"),
                 watermark,
+                rule.watermarkOutline(),
             )
         }
     }
 
     operator fun get(digest: String): Rule? = rules[digest]
 
-    data class Rule(val top: Int, val bottom: Int, val hide: Boolean, val watermark: Rect?) {
+    data class Rule(
+        val top: Int,
+        val bottom: Int,
+        val hide: Boolean,
+        val watermark: Rect?,
+        val outline: List<ImagePoint>?,
+    ) {
         fun decision(bytes: ByteArray): ReaderCheckedStore.Decision {
             if (hide) return ReaderCheckedStore.Decision(true, hiddenPage)
             val rendered = ReaderImageMask(bytes).use { image ->
-                watermark?.let { image.renderWatermark(it) } ?: image.render(top, bottom)
+                watermark?.let { image.renderWatermark(it, outline = outline) } ?: image.render(top, bottom)
             }
             return ReaderCheckedStore.Decision(rendered = rendered)
         }

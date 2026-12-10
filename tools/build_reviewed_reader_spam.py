@@ -12,7 +12,7 @@ FIELDS = (
     "sourceName", "seriesName", "chapterName", "chapterNumber", "pageNumber", "pageCount",
     "imageStage", "pageNumberStage", "extensionPackage", "extensionVersion", "extensionVersionCode",
     "appVersion", "algorithm", "width", "height", "removeTop", "removeBottom", "hide",
-    "watermark", "watermarkMethod", "maskAlgorithm", "maskAnchor", "maskPixelSha256",
+    "watermark", "watermarkMethod", "watermarkOutline", "maskAlgorithm", "maskAnchor", "maskPixelSha256",
 )
 URL_FIELDS = ("sourceBaseUrl", "seriesUrl", "chapterUrl", "pageUrl")
 

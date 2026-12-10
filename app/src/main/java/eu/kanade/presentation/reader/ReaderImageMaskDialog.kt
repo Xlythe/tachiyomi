@@ -40,11 +40,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
@@ -68,7 +66,10 @@ import eu.kanade.tachiyomi.ui.reader.filter.ReaderImageSnap
 import eu.kanade.tachiyomi.ui.reader.filter.ReaderImageTransform
 import eu.kanade.tachiyomi.ui.reader.filter.ReaderSpamReports
 import eu.kanade.tachiyomi.ui.reader.filter.ReaderWatermarkEditor
+import eu.kanade.tachiyomi.ui.reader.filter.ReaderWatermarkTrace
 import eu.kanade.tachiyomi.ui.reader.filter.prepareReaderEditor
+import eu.kanade.tachiyomi.ui.reader.filter.watermarkBounds
+import eu.kanade.tachiyomi.ui.reader.filter.watermarkOutline
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -146,9 +147,18 @@ private fun ReaderImageMaskDialogContent(
             var notice by remember { mutableStateOf<String?>(null) }
             var watermarkMode by remember(page) { mutableStateOf(false) }
             var editor by remember(page) { mutableStateOf(ReaderWatermarkEditor("")) }
+            val watermarkLight = remember { ReaderWatermarkLight() }
+            val watermarkMotion = watermarkLight.motion
+            val primary = MaterialTheme.colorScheme.primary
+            val tertiary = MaterialTheme.colorScheme.tertiary
+            val watermarkPalette = remember(primary, tertiary) { watermarkLightPalette(primary, tertiary) }
+            LaunchedEffect(watermarkMode, watermarkMotion) {
+                if (watermarkMode) watermarkMotion?.animate()
+            }
             var guessedPreview by remember(page) { mutableStateOf<ImageBitmap?>(null) }
             var guessedToken by remember(page) { mutableStateOf<ReaderWatermarkEditor.Preview?>(null) }
             var previewJob by remember(page) { mutableStateOf<Job?>(null) }
+            var snapJob by remember(page) { mutableStateOf<Job?>(null) }
             var showOriginal by remember(page) { mutableStateOf(false) }
             val scope = rememberCoroutineScope()
             val context = LocalContext.current
@@ -186,7 +196,11 @@ private fun ReaderImageMaskDialogContent(
                 if (it != null) transfer(true, it)
             }
 
-            fun updateEditor(next: ReaderWatermarkEditor) {
+            fun updateEditor(next: ReaderWatermarkEditor, from: List<ImagePoint> = emptyList()) {
+                if (next.imageKey != editor.imageKey || next.closed) watermarkLight.reset()
+                if (next.selection != editor.selection || next.outline != editor.outline) {
+                    watermarkLight.select(next.selection, editor.selection, from, editor.outline)
+                }
                 if (next.revision != editor.revision || next.imageKey != editor.imageKey || next.closed) {
                     previewJob?.cancel()
                     guessedPreview = null
@@ -212,6 +226,25 @@ private fun ReaderImageMaskDialogContent(
                 Rect(it.left, it.top, it.right, it.bottom)
             }
 
+            fun snapOutline(points: List<ImagePoint>) {
+                val raw = bytes ?: return
+                val area = watermarkArea() ?: return
+                val revision = editor.revision
+                snapJob?.cancel()
+                snapJob = scope.launch {
+                    val snapped = try {
+                        withContext(Dispatchers.Default) { ReaderImageMask(raw).use { it.snapWatermark(area, points) } }
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (_: Exception) {
+                        null
+                    } ?: return@launch
+                    if (editor.revision != revision || editor.gesturing || editor.closed || !watermarkMode) return@launch
+                    val bounds = watermarkBounds(snapped)
+                    if (bounds.pixels(sourceWidth, height) != null) updateEditor(editor.select(bounds, snapped), points)
+                }
+            }
+
             fun imageTransform(viewportWidth: Float, viewportHeight: Float, padding: Float) = ReaderImageTransform(
                 sourceWidth,
                 height,
@@ -222,12 +255,18 @@ private fun ReaderImageMaskDialogContent(
                 ImagePoint(pan.x.toDouble(), pan.y.toDouble()),
             )
 
-            DisposableEffect(page) { onDispose { previewJob?.cancel() } }
+            DisposableEffect(page) {
+                onDispose {
+                    previewJob?.cancel()
+                    snapJob?.cancel()
+                }
+            }
 
             fun requestPreview() {
                 val raw = bytes ?: return
                 val next = editor.requestPreview(sourceWidth, height)
                 val token = next.pending ?: return
+                snapJob?.cancel()
                 previewJob?.cancel()
                 editor = next
                 guessedPreview = null
@@ -242,7 +281,9 @@ private fun ReaderImageMaskDialogContent(
                             watermarkPreviewMutex.withLock {
                                 ensureActive()
                                 val area = token.area.let { Rect(it.left, it.top, it.right, it.bottom) }
-                                val rendered = watermarkPreviewRenderer(raw, area)
+                                val rendered = token.outline?.let { outline ->
+                                    ReaderImageMask(raw).use { it.renderWatermark(area, outline = outline) }
+                                } ?: watermarkPreviewRenderer(raw, area)
                                 ensureActive()
                                 val options = BitmapFactory.Options().apply {
                                     inSampleSize = 1
@@ -332,6 +373,7 @@ private fun ReaderImageMaskDialogContent(
                                             it.getInt(2).toDouble(),
                                             it.getInt(3).toDouble(),
                                         ),
+                                        outline = rule.watermarkOutline(),
                                     ),
                                 )
                             }
@@ -348,6 +390,7 @@ private fun ReaderImageMaskDialogContent(
                 val raw = bytes ?: return
                 if (!restore && watermarkMode && !editor.canApply(sourceWidth, height)) return
                 val savedWatermark = if (!restore && watermarkMode) requireNotNull(watermarkArea()) else null
+                val savedOutline = if (savedWatermark != null) editor.outline else null
                 val start = (top * height).roundToInt().coerceIn(0, height - 1)
                 val end = (bottom * height).roundToInt().coerceIn(start + 1, height)
                 busy = true
@@ -367,6 +410,7 @@ private fun ReaderImageMaskDialogContent(
                                     metadata,
                                     replacingHash = existingHash,
                                     watermark = savedWatermark,
+                                    watermarkOutline = savedOutline,
                                 )
                                 // Exact whole-image hides stay immediate even if cancelled native preview work remains.
                                 if (savedWatermark == null && start == 0 && end == height) {
@@ -424,7 +468,9 @@ private fun ReaderImageMaskDialogContent(
                 if (!watermarkMode) Text(stringResource(MR.strings.reader_mask_instructions))
                 TextButton(onClick = {
                     stopPreview()
+                    snapJob?.cancel()
                     updateEditor(editor.cancelGesture())
+                    watermarkLight.reset()
                     watermarkMode = !watermarkMode
                 }, enabled = !busy) {
                     Text(if (watermarkMode) "Crop spam instead" else "Select watermark")
@@ -458,8 +504,8 @@ private fun ReaderImageMaskDialogContent(
                         }
                     }
                     Text(
-                        "Draw an oval; pinch to inspect. Preview guesses pixels and may blur artwork. " +
-                            "This image only; no automatic learning.",
+                        "Trace around the watermark to select it. Drag across its corners for an oval. " +
+                            "Pinch to inspect. Preview may blur artwork.",
                         style = MaterialTheme.typography.bodySmall,
                     )
                     if (editor.selection != null && watermarkArea() == null) {
@@ -497,25 +543,24 @@ private fun ReaderImageMaskDialogContent(
                                 contentDescription = if (watermarkMode) "Watermark selection" else "Crop selection"
                                 stateDescription = if (watermarkMode) {
                                     editor.displayedSelection?.let {
-                                        "Oval ${it.left.roundToInt()}, ${it.top.roundToInt()} to " +
+                                        val shape = if (editor.outline == null) "Oval" else "Outline"
+                                        "$shape ${it.left.roundToInt()}, ${it.top.roundToInt()} to " +
                                             "${it.right.roundToInt()}, ${it.bottom.roundToInt()} source pixels"
                                     } ?: "No watermark selected"
                                 } else {
                                     "Rows ${(top * height).roundToInt()} to ${(bottom * height).roundToInt()}"
                                 }
                                 if (!busy && watermarkMode && !editor.gesturing && editor.selection != null) {
+                                    val shape = if (editor.outline == null) "oval" else "outline"
                                     customActions = listOf(
-                                        "Move oval left one pixel" to (-1.0 to 0.0),
-                                        "Move oval right one pixel" to (1.0 to 0.0),
-                                        "Move oval up one pixel" to (0.0 to -1.0),
-                                        "Move oval down one pixel" to (0.0 to 1.0),
+                                        "Move $shape left one pixel" to (-1.0 to 0.0),
+                                        "Move $shape right one pixel" to (1.0 to 0.0),
+                                        "Move $shape up one pixel" to (0.0 to -1.0),
+                                        "Move $shape down one pixel" to (0.0 to 1.0),
                                     ).map { (label, delta) ->
                                         CustomAccessibilityAction(label) {
                                             updateEditor(
-                                                editor.select(
-                                                    requireNotNull(editor.selection)
-                                                        .shifted(delta.first, delta.second, sourceWidth, height),
-                                                ),
+                                                editor.shiftSelection(delta.first, delta.second, sourceWidth, height),
                                             )
                                             true
                                         }
@@ -554,15 +599,19 @@ private fun ReaderImageMaskDialogContent(
                                 awaitEachGesture {
                                     val down = awaitFirstDown()
                                     val (y, drawnHeight) = geometry()
-                                    if (watermarkMode) {
-                                        updateEditor(
-                                            editor.begin(
-                                                transform().watermarkPoint(
-                                                    ImagePoint(down.position.x.toDouble(), down.position.y.toDouble()),
-                                                ),
-                                            ),
-                                        )
+                                    fun sourcePoint(position: Offset) = transform().watermarkPoint(
+                                        ImagePoint(position.x.toDouble(), position.y.toDouble()),
+                                    )
+                                    val trace = if (watermarkMode) {
+                                        snapJob?.cancel()
+                                        val start = sourcePoint(down.position)
+                                        updateEditor(editor.begin(start))
+                                        watermarkLight.start(start)
+                                        ReaderWatermarkTrace(start, 2.dp.toPx() / transform().scale)
+                                    } else {
+                                        null
                                     }
+                                    var end = down.position
                                     val topDistance = abs(down.position.y - (y + drawnHeight * top))
                                     val bottomDistance = abs(down.position.y - (y + drawnHeight * bottom))
                                     var handle = if (minOf(topDistance, bottomDistance) <= 32.dp.toPx()) {
@@ -584,6 +633,7 @@ private fun ReaderImageMaskDialogContent(
                                             // Compose represents Android ACTION_CANCEL as consumed pointer-up changes.
                                             // Another recognizer taking this gesture also cancels our uncommitted oval.
                                             if (watermarkMode && event.changes.any { it.isConsumed }) {
+                                                watermarkLight.cancel()
                                                 updateEditor(editor.cancelGesture())
                                                 break
                                             }
@@ -593,6 +643,7 @@ private fun ReaderImageMaskDialogContent(
                                             }
                                             if (watermarkMode) {
                                                 if (multi || editor.phase == ReaderWatermarkEditor.Phase.NAVIGATING) {
+                                                    watermarkLight.cancel()
                                                     updateEditor(editor.navigate())
                                                     if (pressed.size > 1) {
                                                         val centroid = event.calculateCentroid(useCurrent = false)
@@ -610,15 +661,15 @@ private fun ReaderImageMaskDialogContent(
                                                         pan += event.calculatePan()
                                                     }
                                                 } else {
-                                                    pressed.firstOrNull { it.id == down.id }?.let { change ->
+                                                    event.changes.firstOrNull { it.id == down.id }?.let { change ->
+                                                        end = change.position
+                                                        val point = sourcePoint(end)
+                                                        trace?.append(point)
+                                                        trace?.let { watermarkLight.track(it.snapshot()) }
+                                                        if (!change.pressed) return@let
                                                         updateEditor(
                                                             editor.move(
-                                                                transform().watermarkPoint(
-                                                                    ImagePoint(
-                                                                        change.position.x.toDouble(),
-                                                                        change.position.y.toDouble(),
-                                                                    ),
-                                                                ),
+                                                                point,
                                                                 (change.position - down.position).getDistance() >
                                                                     viewConfiguration.touchSlop,
                                                             ),
@@ -645,9 +696,22 @@ private fun ReaderImageMaskDialogContent(
                                             )
                                             event.changes.forEach { it.consume() }
                                         } while (event.changes.any { it.pressed })
-                                        if (watermarkMode) updateEditor(editor.finish())
+                                        if (watermarkMode) {
+                                            val enclosed = if (editor.phase == ReaderWatermarkEditor.Phase.DRAWING) {
+                                                trace?.enclosedBounds(sourcePoint(end))
+                                            } else {
+                                                null
+                                            }
+                                            val outline = if (enclosed != null) trace?.snapshot() else null
+                                            updateEditor(editor.finish(enclosed, outline), outline.orEmpty())
+                                            outline?.let(::snapOutline)
+                                            watermarkLight.cancel()
+                                        }
                                     } catch (e: CancellationException) {
-                                        if (watermarkMode) updateEditor(editor.cancelGesture())
+                                        if (watermarkMode) {
+                                            watermarkLight.cancel()
+                                            updateEditor(editor.cancelGesture())
+                                        }
                                         throw e
                                     }
                                 }
@@ -677,30 +741,14 @@ private fun ReaderImageMaskDialogContent(
                                 )
                             }
                             if (watermarkMode) {
-                                editor.displayedSelection?.let { area ->
-                                    val origin = transform.toViewport(ImagePoint(area.left, area.top))
-                                    val position = Offset(origin.x.toFloat(), origin.y.toFloat())
-                                    val contour = Size(
-                                        ((area.right - area.left) * transform.scale).toFloat(),
-                                        ((area.bottom - area.top) * transform.scale).toFloat(),
-                                    )
-                                    drawOval(
-                                        Color.Black.copy(alpha = 0.5f),
-                                        position,
-                                        contour,
-                                        style = Stroke(5.dp.toPx()),
-                                    )
-                                    drawOval(
-                                        Brush.linearGradient(
-                                            listOf(Color(0xFF94EAFF), Color.White, Color(0xFFD7B5FF)),
-                                            start = position,
-                                            end = position + Offset(contour.width, contour.height),
-                                        ),
-                                        position,
-                                        contour,
-                                        style = Stroke(2.5.dp.toPx()),
-                                    )
-                                }
+                                drawWatermarkLight(
+                                    watermarkLight,
+                                    transform,
+                                    editor.selection,
+                                    editor.outline,
+                                    editor.draft,
+                                    watermarkPalette,
+                                )
                             }
                             (if (watermarkMode) emptyList() else listOf(top, bottom)).forEach { edge ->
                                 val lineY = y + drawnHeight * edge

@@ -23,6 +23,15 @@ import java.util.zip.ZipOutputStream
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+internal fun JSONObject.watermarkOutline(): List<ImagePoint>? {
+    if (!has("watermarkOutline")) return null
+    val coordinates = getJSONArray("watermarkOutline")
+    require(coordinates.length() in 6..512 && coordinates.length() % 2 == 0)
+    return List(coordinates.length() / 2) { i ->
+        ImagePoint(coordinates.getDouble(2 * i), coordinates.getDouble(2 * i + 1))
+    }
+}
+
 /** User-authored rules are independent of sources and never overwrite chapter/download files. */
 object ReaderImageRules {
     val revision = MutableStateFlow(0L)
@@ -75,7 +84,7 @@ object ReaderImageRules {
             for (field in listOf(
                 "sha256", "width", "height", "removeTop", "removeBottom", "hide",
                 "maskPixelSha256", "maskProbeSha256", "maskProbeOffset", "maskAlgorithm", "maskAnchor",
-                "watermark", "watermarkMethod",
+                "watermark", "watermarkMethod", "watermarkOutline",
             )) {
                 if (rule.has(field)) effect.put(field, rule.get(field))
             }
@@ -234,10 +243,18 @@ object ReaderImageRules {
                         val area = rule.getJSONArray("watermark")
                         val method = rule.getString("watermarkMethod")
                         val legacy = method == "ellipse-horizontal-interpolation-v1"
-                        require(area.length() == 4 && (legacy || method == "ellipse-push-pull-v2"))
+                        val outline = rule.watermarkOutline()
+                        require(
+                            area.length() == 4 && if (outline == null) {
+                                legacy || method == "ellipse-push-pull-v2"
+                            } else {
+                                method == "polygon-push-pull-v3"
+                            },
+                        )
                         image.renderWatermark(
                             Rect(area.getInt(0), area.getInt(1), area.getInt(2), area.getInt(3)),
                             legacy = legacy,
+                            outline = outline,
                         )
                     } else {
                         if (!rule.getBoolean("hide")) {
@@ -311,14 +328,16 @@ object ReaderImageRules {
     }
 
     @Synchronized
-    fun save(
+    internal fun save(
         bytes: ByteArray,
         top: Int,
         bottom: Int,
         metadata: JSONObject,
         replacingHash: String? = null,
         watermark: Rect? = null,
+        watermarkOutline: List<ImagePoint>? = null,
     ) {
+        require(watermark != null || watermarkOutline == null)
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         require(bounds.outWidth > 0 && bounds.outHeight > 0) { "Unsupported image" }
@@ -338,7 +357,10 @@ object ReaderImageRules {
             put("hide", hide)
             if (watermark != null) {
                 put("watermark", JSONArray(listOf(watermark.left, watermark.top, watermark.right, watermark.bottom)))
-                put("watermarkMethod", "ellipse-push-pull-v2")
+                put("watermarkMethod", if (watermarkOutline == null) "ellipse-push-pull-v2" else "polygon-push-pull-v3")
+                watermarkOutline?.let { points ->
+                    put("watermarkOutline", JSONArray().apply { points.forEach { put(it.x).put(it.y) } })
+                }
             }
             put("replacementFile", replacement.name)
             put("createdAt", rules()[hash]?.optLong("createdAt") ?: System.currentTimeMillis())
@@ -346,7 +368,7 @@ object ReaderImageRules {
         }
         // Build the replacement before publishing the rule, so a failed crop cannot hide a page.
         val rendered = ReaderImageMask(bytes).use { image ->
-            if (watermark != null) return@use image.renderWatermark(watermark)
+            if (watermark != null) return@use image.renderWatermark(watermark, outline = watermarkOutline)
             if (!hide) {
                 val probe = image.probeOffset(top, bottom)
                 rule.put("maskProbeOffset", probe)

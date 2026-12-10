@@ -66,6 +66,38 @@ class ReaderWatermarkEditorTest {
     }
 
     @Test
+    fun closedTraceUsesTheWholeLoopInEitherDirection() {
+        val path = listOf(
+            ImagePoint(40.0, 35.0),
+            ImagePoint(36.0, 24.0),
+            ImagePoint(25.0, 20.0),
+            ImagePoint(14.0, 24.0),
+            ImagePoint(10.0, 35.0),
+            ImagePoint(14.0, 46.0),
+            ImagePoint(25.0, 50.0),
+            ImagePoint(36.0, 46.0),
+        )
+        for (points in listOf(path, path.reversed())) {
+            val trace = ReaderWatermarkTrace(points.first(), 1.0)
+            points.drop(1).forEach(trace::append)
+            val bounds = trace.enclosedBounds(points.first())
+            assertEquals(area, bounds)
+            val editor = ReaderWatermarkEditor("image").begin(points.first()).move(points.last(), true)
+            assertEquals(area, editor.finish(bounds).selection)
+            assertNull(editor.navigate().finish(bounds).selection)
+        }
+    }
+
+    @Test
+    fun anOpenDragOrRetracedLineDoesNotBecomeALoop() {
+        val start = ImagePoint(10.0, 20.0)
+        val trace = ReaderWatermarkTrace(start, 1.0)
+        repeat(12) { trace.append(ImagePoint(12.0 + it * 2, 22.0 + it * 2)) }
+        assertNull(trace.enclosedBounds(ImagePoint(40.0, 50.0)))
+        assertNull(trace.enclosedBounds(start))
+    }
+
+    @Test
     fun undoRestoresPreviousSelectionAndRequiresANewPreviewWithoutPersistingAnything() {
         val original = ready()
         val edited = original.select(ImageBounds(20.0, 30.0, 50.0, 70.0))

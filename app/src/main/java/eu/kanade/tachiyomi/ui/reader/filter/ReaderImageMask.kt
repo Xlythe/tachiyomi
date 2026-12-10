@@ -221,11 +221,42 @@ internal class ReaderImageMask(
         }
     }
 
-    /** Reconstruct the selection from the surrounding pixels in both directions. */
-    fun renderWatermark(area: Rect, legacy: Boolean = false): ByteArray {
+    fun snapWatermark(area: Rect, outline: List<ImagePoint>): List<ImagePoint>? {
+        val regional = decoder ?: return null
+        val margin = (minOf(area.width(), area.height()) / 7).coerceIn(2, 36)
+        val patch = Rect(
+            (area.left - margin).coerceAtLeast(0),
+            (area.top - margin).coerceAtLeast(0),
+            (area.right + margin).coerceAtMost(width),
+            (area.bottom + margin).coerceAtMost(height),
+        )
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = 1
+            while (maxOf(patch.width(), patch.height()) / inSampleSize > 160) inSampleSize *= 2
+        }
+        val sample = regional.decodeRegion(patch, options) ?: return null
+        try {
+            val pixels = IntArray(sample.width * sample.height)
+            sample.getPixels(pixels, 0, sample.width, 0, 0, sample.width, sample.height)
+            val sx = patch.width().toDouble() / sample.width
+            val sy = patch.height().toDouble() / sample.height
+            return ReaderWatermarkSnap.find(
+                pixels, sample.width, sample.height,
+                outline.map { ImagePoint((it.x - patch.left) / sx, (it.y - patch.top) / sy) },
+            )?.map { ImagePoint(it.x * sx + patch.left, it.y * sy + patch.top) }
+        } finally {
+            sample.recycle()
+        }
+    }
+
+    /** Reconstruct the selected pixels using the surrounding image. */
+    fun renderWatermark(area: Rect, legacy: Boolean = false, outline: List<ImagePoint>? = null): ByteArray {
         require(width.toLong() * height <= 40_000_000) { "Image too large to filter safely" }
         require(area.left > 0 && area.top >= 0 && area.right < width && area.bottom <= height)
         require(area.width() > 1 && area.height() > 1 && area.width().toLong() * area.height() <= 1_000_000)
+        require(outline == null || !legacy && outline.size in 3..256 && outline.all {
+            it.x in (area.left - 0.5)..(area.right + 0.5) && it.y in (area.top - 0.5)..(area.bottom + 0.5)
+        })
         val result = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         try {
             val canvas = Canvas(result)
@@ -246,19 +277,45 @@ internal class ReaderImageMask(
             val ry = area.height() / 2f
             val starts = IntArray(area.height())
             val ends = IntArray(area.height())
+            val polygon = outline?.let { points ->
+                watermarkPolygon(
+                    area.width(),
+                    area.height(),
+                    points.map { ImagePoint(it.x - area.left, it.y - area.top) },
+                )
+            }
             for (y in area.top until area.bottom) {
+                val row = (y - patch.top) * patch.width()
+                if (polygon != null) {
+                    val start = (y - area.top) * area.width()
+                    polygon.copyInto(missing, row + area.left - patch.left, start, start + area.width())
+                    continue
+                }
                 val dy = (y - cy) / ry
                 val span = rx * sqrt((1f - dy * dy).coerceAtLeast(0f))
                 val first = ceil(cx - span).toInt().coerceAtLeast(area.left) - patch.left
                 val last = floor(cx + span).toInt().coerceAtMost(area.right - 1) - patch.left
                 starts[y - area.top] = first
                 ends[y - area.top] = last
-                val row = (y - patch.top) * patch.width()
                 if (first <= last) missing.fill(true, row + first, row + last + 1)
             }
             if (!legacy) ReaderWatermarkFill.fill(pixels, missing, patch.width(), patch.height())
             for (y in area.top until area.bottom) {
                 val row = (y - patch.top) * patch.width()
+                if (polygon != null) {
+                    val end = area.right - patch.left
+                    var x = area.left - patch.left
+                    while (x < end) {
+                        if (!missing[row + x]) {
+                            x++
+                            continue
+                        }
+                        val start = x
+                        while (x < end && missing[row + x]) x++
+                        result.setPixels(pixels, row + start, patch.width(), patch.left + start, y, x - start, 1)
+                    }
+                    continue
+                }
                 val first = starts[y - area.top]
                 val last = ends[y - area.top]
                 if (first > last) continue

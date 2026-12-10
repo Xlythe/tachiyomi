@@ -76,7 +76,10 @@ class ReaderWatermarkDialogTest {
     private fun description() = mask().fetchSemanticsNode().config[SemanticsProperties.StateDescription]
     private fun rectangle(): Rect {
         val match =
-            requireNotNull(Regex("Oval ([-0-9]+), ([-0-9]+) to ([-0-9]+), ([-0-9]+) source pixels").find(description()))
+            requireNotNull(
+                Regex("(?:Oval|Outline) ([-0-9]+), ([-0-9]+) to ([-0-9]+), ([-0-9]+) source pixels")
+                    .find(description()),
+            )
         return match.groupValues.drop(1).map { it.toInt() }.let { Rect(it[0], it[1], it[2], it[3]) }
     }
     private fun start(renderer: (suspend (ByteArray, Rect) -> ByteArray)? = null) {
@@ -206,6 +209,50 @@ class ReaderWatermarkDialogTest {
         instrumentation.runOnMainSync {
             compose.activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
+    }
+
+    @Test fun freehandLoopSettlesOnTheEnclosedSourcePixels() {
+        start()
+        zoom3()
+        val loop = listOf(
+            point(380, 1900), point(356, 1830), point(300, 1800), point(244, 1830),
+            point(220, 1900), point(244, 1970), point(300, 2000), point(356, 1970), point(380, 1900),
+        )
+        mask().performTouchInput {
+            down(loop.first())
+            loop.drop(1).forEach { moveTo(it, 64) }
+            up()
+        }
+        compose.waitForIdle()
+        assertArea()
+        assertTrue(description().startsWith("Outline"))
+        assertOvalDrawnOnItsSourceBoundary()
+        compose.onNodeWithText("Apply").assertIsNotEnabled()
+        screenshot("reader-watermark-loop-settled.png")
+    }
+
+    @Test fun lassoSnapsToTheVisibleMarkAndUndoRestoresTheDrawing() {
+        start()
+        zoom3()
+        val loop = listOf(
+            point(440, 1995), point(436, 1665), point(300, 1650), point(164, 1665),
+            point(160, 1995), point(164, 2335), point(300, 2350), point(436, 2335), point(440, 1995),
+        )
+        mask().performTouchInput {
+            down(loop.first())
+            loop.drop(1).forEach { moveTo(it, 80) }
+            up()
+        }
+        compose.waitUntil(20_000) {
+            runCatching { rectangle().left in 194..206 }.getOrDefault(false)
+        }
+        val snapped = rectangle()
+        assertTrue(snapped.top in 1694..1706)
+        assertTrue(snapped.right in 394..406)
+        assertTrue(snapped.bottom in 2294..2306)
+        screenshot("reader-watermark-snap-settled.png")
+        compose.onNodeWithText("Undo selection").performScrollTo().performClick()
+        assertArea(Rect(160, 1650, 440, 2350))
     }
 
     @Test fun sampledOddImageUsesExactSourcePixelsAndSavedSelectionReopensWithoutAutoApply() {

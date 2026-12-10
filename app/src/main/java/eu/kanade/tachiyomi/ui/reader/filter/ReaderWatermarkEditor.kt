@@ -1,9 +1,13 @@
 package eu.kanade.tachiyomi.ui.reader.filter
 
+import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 internal data class ImagePoint(val x: Double, val y: Double) {
     init { require(x.isFinite() && y.isFinite()) }
+
+    fun distanceTo(other: ImagePoint) = hypot(x - other.x, y - other.y)
 }
 
 internal data class ImagePixels(val left: Int, val top: Int, val right: Int, val bottom: Int)
@@ -37,6 +41,48 @@ internal data class ImageBounds(val left: Double, val top: Double, val right: Do
             maxOf(a.x, b.x),
             maxOf(a.y, b.y),
         )
+    }
+}
+
+/** A bounded source-coordinate trace. Open drags still select an oval by its opposite corners. */
+internal class ReaderWatermarkTrace(start: ImagePoint, private val spacing: Double) {
+    private val points = mutableListOf(start)
+    private var bounds = ImageBounds.between(start, start)
+
+    fun append(point: ImagePoint) {
+        bounds = ImageBounds(
+            minOf(bounds.left, point.x),
+            minOf(bounds.top, point.y),
+            maxOf(bounds.right, point.x),
+            maxOf(bounds.bottom, point.y),
+        )
+        if (points.last().distanceTo(point) < spacing) return
+        if (points.size == 256) {
+            for (i in points.lastIndex - 1 downTo 1 step 2) points.removeAt(i)
+        }
+        points += point
+    }
+
+    fun snapshot(): List<ImagePoint> = points.toList()
+
+    fun enclosedBounds(end: ImagePoint): ImageBounds? {
+        val width = bounds.right - bounds.left
+        val height = bounds.bottom - bounds.top
+        if (points.size < 8 || width < spacing * 3 || height < spacing * 3 ||
+            points.first().distanceTo(end) > hypot(width, height) * 0.25
+        ) {
+            return null
+        }
+        val origin = points.first()
+        var area = 0.0
+        for (i in 1 until points.lastIndex) {
+            val a = points[i]
+            val b = points[i + 1]
+            area += (a.x - origin.x) * (b.y - origin.y) - (a.y - origin.y) * (b.x - origin.x)
+        }
+        val last = points.last()
+        area += (last.x - origin.x) * (end.y - origin.y) - (last.y - origin.y) * (end.x - origin.x)
+        return bounds.takeIf { abs(area) >= width * height * 0.6 }
     }
 }
 
@@ -81,11 +127,13 @@ internal class ReaderImageTransform(
 internal data class ReaderWatermarkEditor(
     val imageKey: String,
     val selection: ImageBounds? = null,
+    val outline: List<ImagePoint>? = null,
     val revision: Long = 0,
     val phase: Phase = Phase.IDLE,
     val anchor: ImagePoint? = null,
     val draft: ImageBounds? = null,
     val previous: ImageBounds? = null,
+    val previousOutline: List<ImagePoint>? = null,
     val canUndo: Boolean = false,
     val serial: Long = 0,
     val pending: Preview? = null,
@@ -93,7 +141,13 @@ internal data class ReaderWatermarkEditor(
     val closed: Boolean = false,
 ) {
     enum class Phase { IDLE, PENDING, DRAWING, NAVIGATING }
-    data class Preview(val imageKey: String, val revision: Long, val serial: Long, val area: ImagePixels)
+    data class Preview(
+        val imageKey: String,
+        val revision: Long,
+        val serial: Long,
+        val area: ImagePixels,
+        val outline: List<ImagePoint>?,
+    )
     val gesturing get() = phase != Phase.IDLE
     val displayedSelection get() = draft ?: selection
 
@@ -107,11 +161,11 @@ internal data class ReaderWatermarkEditor(
 
     fun navigate() = if (closed) this else copy(phase = Phase.NAVIGATING, anchor = null, draft = null)
 
-    fun finish(): ReaderWatermarkEditor {
-        val next = draft
+    fun finish(enclosed: ImageBounds? = null, contour: List<ImagePoint>? = null): ReaderWatermarkEditor {
+        val next = enclosed ?: draft
         val idle = copy(phase = Phase.IDLE, anchor = null, draft = null)
         return if (phase == Phase.DRAWING && next != null && next.right > next.left && next.bottom > next.top) {
-            idle.select(next)
+            idle.select(next, contour)
         } else {
             idle
         }
@@ -119,12 +173,13 @@ internal data class ReaderWatermarkEditor(
 
     fun cancelGesture() = copy(phase = Phase.IDLE, anchor = null, draft = null)
 
-    fun select(area: ImageBounds?): ReaderWatermarkEditor = if (closed || area == selection) {
-        this
-    } else {
-        copy(
+    fun select(area: ImageBounds?, contour: List<ImagePoint>? = null): ReaderWatermarkEditor {
+        if (closed || (area == selection && contour == outline)) return this
+        return copy(
             selection = area,
+            outline = contour,
             previous = selection,
+            previousOutline = outline,
             canUndo = true,
             revision = revision + 1,
             serial = serial + 1,
@@ -133,12 +188,23 @@ internal data class ReaderWatermarkEditor(
         )
     }
 
+    fun shiftSelection(dx: Double, dy: Double, width: Int, height: Int): ReaderWatermarkEditor {
+        val area = selection ?: return this
+        val moved = area.shifted(dx, dy, width, height)
+        return select(
+            moved,
+            outline?.map { ImagePoint(it.x + moved.left - area.left, it.y + moved.top - area.top) },
+        )
+    }
+
     fun undo() = if (closed || gesturing || !canUndo) {
         this
     } else {
         copy(
             selection = previous,
+            outline = previousOutline,
             previous = null,
+            previousOutline = null,
             canUndo = false,
             revision = revision + 1,
             serial = serial + 1,
@@ -151,7 +217,7 @@ internal data class ReaderWatermarkEditor(
         val area = selection?.pixels(width, height) ?: return this
         if (closed || gesturing || imageKey.isEmpty()) return this
         val next = serial + 1
-        return copy(serial = next, pending = Preview(imageKey, revision, next, area), ready = null)
+        return copy(serial = next, pending = Preview(imageKey, revision, next, area, outline), ready = null)
     }
 
     fun completePreview(token: Preview) = if (accepts(token)) copy(pending = null, ready = token) else this
@@ -164,7 +230,7 @@ internal data class ReaderWatermarkEditor(
             ready?.let {
                 it.imageKey == imageKey &&
                     it.revision == revision &&
-                    it.area == selection?.pixels(width, height)
+                    it.area == selection?.pixels(width, height) && it.outline == outline
             }
                 == true
             )
