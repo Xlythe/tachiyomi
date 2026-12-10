@@ -272,6 +272,11 @@ class ReaderViewModel @JvmOverloads constructor(
 
                     val context = Injekt.get<Application>()
                     val source = sourceManager.getOrStub(manga.source)
+                    val downloadCheck = downloadManager.prioritizeManga(manga)
+                    val filtersByDownload = manga.downloadedFilterRaw == Manga.CHAPTER_SHOW_DOWNLOADED ||
+                        manga.downloadedFilterRaw == Manga.CHAPTER_SHOW_NOT_DOWNLOADED
+                    val usesDownloadFilter = readerPreferences.skipFiltered().get() && filtersByDownload
+                    if (basePreferences.downloadedOnly().get() || usesDownloadFilter) downloadCheck?.join()
                     loader = ChapterLoader(context, downloadManager, downloadProvider, tempFileManager, manga, source)
 
                     loadChapter(loader!!, chapterList.first { chapterId == it.chapter.id })

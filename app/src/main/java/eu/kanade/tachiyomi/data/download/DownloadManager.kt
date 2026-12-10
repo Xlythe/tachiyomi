@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.data.download
 
 import android.content.Context
+import com.hippo.unifile.UniFile
 import eu.kanade.tachiyomi.data.download.model.Download
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.model.Page
@@ -152,15 +153,12 @@ class DownloadManager(
     /**
      * Builds the page list of a downloaded chapter.
      *
-     * @param source the source of the chapter.
-     * @param manga the manga of the chapter.
-     * @param chapter the downloaded chapter.
+     * @param chapterDir the folder already resolved by the reader.
      * @return the list of pages from the chapter.
      */
-    fun buildPageList(source: Source, manga: Manga, chapter: Chapter): List<Page> {
-        val chapterDir = provider.findChapterDir(chapter.name, chapter.scanlator, manga.title, source)
-        val files = chapterDir?.listFiles().orEmpty()
-            .filter { "image" in it.type.orEmpty() }
+    internal fun buildPageList(chapterDir: UniFile): List<Page> {
+        val files = chapterDir.downloadEntries(context, includeFileTypes = true).orEmpty()
+            .filter { "image" in it.mimeType.orEmpty() }
 
         if (files.isEmpty()) {
             throw Exception(context.stringResource(MR.strings.page_list_empty_error))
@@ -206,6 +204,8 @@ class DownloadManager(
     fun getDownloadCount(manga: Manga): Int {
         return cache.getDownloadCount(manga)
     }
+
+    fun prioritizeManga(manga: Manga) = cache.prioritizeManga(manga)
 
     fun cancelQueuedDownloads(downloads: List<Download>) {
         removeFromDownloadQueue(downloads.map { it.chapter })
@@ -406,16 +406,14 @@ class DownloadManager(
             .mapNotNull { mangaDir.findFile(it) }
             .firstOrNull() ?: return
 
-        var newName = provider.getChapterDirName(newChapter.name, newChapter.scanlator)
-        if (oldDownload.isFile && oldDownload.extension == "cbz") {
-            newName += ".cbz"
-        }
+        val chapterDirName = provider.getChapterDirName(newChapter.name, newChapter.scanlator)
+        val newName = if (oldDownload.isFile && oldDownload.extension == "cbz") "$chapterDirName.cbz" else chapterDirName
 
         if (oldDownload.name == newName) return
 
         if (oldDownload.renameTo(newName)) {
             cache.removeChapter(oldChapter, manga)
-            cache.addChapter(newName, mangaDir, manga)
+            cache.addChapter(chapterDirName, mangaDir, manga)
         } else {
             logcat(LogPriority.ERROR) { "Could not rename downloaded chapter: ${oldNames.joinToString()}" }
         }

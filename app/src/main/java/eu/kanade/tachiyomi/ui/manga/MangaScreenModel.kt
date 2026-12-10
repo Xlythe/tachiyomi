@@ -199,6 +199,7 @@ class MangaScreenModel(
 
         screenModelScope.launchIO {
             val manga = getMangaAndChapters.awaitManga(mangaId)
+            val downloadCheck = if (manga.isLocal()) null else downloadCache.prioritizeManga(manga)
             val chapters = getMangaAndChapters.awaitChapters(mangaId, applyScanlatorFilter = true)
                 .toChapterListItems(manga)
 
@@ -221,6 +222,15 @@ class MangaScreenModel(
                     isRefreshingData = needRefreshInfo || needRefreshChapter,
                     dialog = null,
                 )
+            }
+
+            if (downloadCheck != null) {
+                screenModelScope.launchIO {
+                    downloadCheck.join()
+                    updateSuccessState { current ->
+                        current.copy(chapters = current.chapters.map { it.chapter }.toChapterListItems(current.manga))
+                    }
+                }
             }
 
             // Start observe tracking since it only needs mangaId

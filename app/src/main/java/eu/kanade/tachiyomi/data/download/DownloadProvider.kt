@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.data.download
 
 import android.content.Context
+import android.provider.DocumentsContract
 import com.hippo.unifile.UniFile
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.util.storage.DiskUtil
@@ -80,10 +81,19 @@ class DownloadProvider(
      * @param source the source of the chapter.
      */
     fun findChapterDir(chapterName: String, chapterScanlator: String?, mangaTitle: String, source: Source): UniFile? {
-        val mangaDir = findMangaDir(mangaTitle, source)
-        return getValidChapterDirNames(chapterName, chapterScanlator).asSequence()
-            .mapNotNull { mangaDir?.findFile(it, true) }
-            .firstOrNull()
+        val mangaDir = findMangaDir(mangaTitle, source) ?: return null
+        val names = getValidChapterDirNames(chapterName, chapterScanlator)
+        if (DocumentsContract.isTreeUri(mangaDir.uri)) {
+            val entries = mangaDir.downloadEntries(context)
+            if (entries != null) {
+                for (name in names) {
+                    val match = entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: continue
+                    UniFile.fromUri(context, match.uri)?.let { return it }
+                }
+                return null
+            }
+        }
+        return names.firstNotNullOfOrNull { mangaDir.findFile(it, true) }
     }
 
     /**
