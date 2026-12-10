@@ -1,7 +1,18 @@
 -dontobfuscate
 
--keep,allowoptimization class eu.kanade.**
--keep,allowoptimization class tachiyomi.**
+# Injekt resolves dependencies from generic signatures.
+-keepattributes Signature
+-keep,allowshrinking class * extends uy.kohesive.injekt.api.FullTypeReference
+
+# WindowManager discovers these optional implementations on the device.
+-dontwarn androidx.window.extensions.**
+-dontwarn androidx.window.sidecar.**
+
+# External extensions link against these packages at runtime.
+-keep,allowoptimization class eu.kanade.tachiyomi.source.** { public protected *; }
+-keep,allowoptimization class eu.kanade.tachiyomi.network.** { public protected *; }
+-keep,allowoptimization class eu.kanade.tachiyomi.util.** { public protected *; }
+-keep,allowoptimization class tachiyomi.core.** { public protected *; }
 
 # Keep common dependencies used in extensions
 -keep,allowoptimization class androidx.preference.** { public protected *; }
