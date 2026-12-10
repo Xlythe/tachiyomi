@@ -63,9 +63,9 @@ class HistoryRepositoryImpl(
         try {
             handler.await {
                 historyQueries.upsert(
-                    historyUpdate.chapterId,
-                    historyUpdate.readAt,
-                    historyUpdate.sessionReadDuration,
+                    chapterId = historyUpdate.chapterId,
+                    readAt = historyUpdate.readAt,
+                    time_read = historyUpdate.sessionReadDuration,
                 )
             }
         } catch (e: Exception) {

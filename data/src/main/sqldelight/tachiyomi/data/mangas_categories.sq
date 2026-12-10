@@ -9,7 +9,7 @@ CREATE TABLE mangas_categories(
     ON DELETE CASCADE
 );
 
-CREATE INDEX idx_mangas_categories_manga_id ON mangas_categories(manga_id);
+CREATE UNIQUE INDEX idx_mangas_categories_manga_category ON mangas_categories(manga_id, category_id);
 CREATE INDEX idx_mangas_categories_category_id ON mangas_categories(category_id);
 
 CREATE TRIGGER update_last_modified_at_mangas_categories
@@ -23,7 +23,8 @@ END;
 
 insert:
 INSERT INTO mangas_categories(manga_id, category_id, last_modified_at)
-VALUES (:mangaId, :categoryId, strftime('%s', 'now'));
+VALUES (:mangaId, :categoryId, strftime('%s', 'now'))
+ON CONFLICT(manga_id, category_id) DO NOTHING;
 
 deleteMangaCategoryByMangaId:
 DELETE FROM mangas_categories

@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.data.cache
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.text.format.Formatter
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.util.storage.DiskUtil
@@ -89,8 +90,25 @@ class ChapterCache(
     suspend fun getImageFile(imageUrl: String): File? = images.get(cacheKey(imageUrl))
 
     @Throws(IOException::class)
-    suspend fun putImageToCache(imageUrl: String, response: Response): File = response.use {
-        images.put(cacheKey(imageUrl)) { output -> response.body.source().saveTo(output) }
+    suspend fun putImageToCache(
+        imageUrl: String,
+        response: Response,
+        onHeader: ((width: Int, height: Int) -> Unit)? = null,
+    ): File = response.use {
+        val source = response.body.source()
+        images.put(cacheKey(imageUrl)) { output ->
+            if (onHeader != null) {
+                source.request(512)
+                val headerSize = minOf(source.buffer.size, 64 * 1024L)
+                if (headerSize > 0) {
+                    val header = source.peek().use { it.readByteArray(headerSize) }
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(header, 0, header.size, bounds)
+                    if (bounds.outWidth > 0 && bounds.outHeight > 0) onHeader(bounds.outWidth, bounds.outHeight)
+                }
+            }
+            source.saveTo(output)
+        }
     }
 
     suspend fun clear(): Int = pageLists.clear() + images.clear()

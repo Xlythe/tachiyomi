@@ -27,10 +27,34 @@ WHERE dateUpload > :after
 ORDER BY datefetch DESC
 LIMIT :limit;
 
-getUpdatesByReadStatus:
+getReadUpdates:
 SELECT *
 FROM updatesView
-WHERE read = :read
+WHERE read = 1
 AND dateUpload > :after
 ORDER BY datefetch DESC
+LIMIT :limit;
+
+getUnreadUpdates:
+SELECT
+    mangas._id AS mangaId,
+    coalesce(mangas.custom_title, mangas.title) AS mangaTitle,
+    chapters._id AS chapterId,
+    chapters.name AS chapterName,
+    chapters.scanlator,
+    chapters.read,
+    chapters.bookmark,
+    chapters.last_page_read,
+    mangas.source,
+    mangas.favorite,
+    mangas.thumbnail_url AS thumbnailUrl,
+    mangas.cover_last_modified AS coverLastModified,
+    chapters.date_upload AS dateUpload,
+    chapters.date_fetch AS datefetch
+FROM chapters CROSS JOIN mangas ON mangas._id = chapters.manga_id
+WHERE chapters.read = 0
+AND mangas.favorite = 1
+AND chapters.date_fetch > mangas.date_added
+AND chapters.date_upload > :after
+ORDER BY chapters.date_fetch DESC
 LIMIT :limit;

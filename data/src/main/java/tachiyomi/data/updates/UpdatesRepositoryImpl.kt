@@ -1,10 +1,12 @@
 package tachiyomi.data.updates
 
+import app.cash.sqldelight.Query
 import kotlinx.coroutines.flow.Flow
 import tachiyomi.data.DatabaseHandler
 import tachiyomi.domain.manga.model.MangaCover
 import tachiyomi.domain.updates.model.UpdatesWithRelations
 import tachiyomi.domain.updates.repository.UpdatesRepository
+import tachiyomi.view.UpdatesViewQueries
 
 class UpdatesRepositoryImpl(
     private val databaseHandler: DatabaseHandler,
@@ -16,12 +18,7 @@ class UpdatesRepositoryImpl(
         limit: Long,
     ): List<UpdatesWithRelations> {
         return databaseHandler.awaitList {
-            updatesViewQueries.getUpdatesByReadStatus(
-                read = read,
-                after = after,
-                limit = limit,
-                mapper = ::mapUpdatesWithRelations,
-            )
+            updatesViewQueries.byReadStatus(read, after, limit)
         }
     }
 
@@ -37,13 +34,18 @@ class UpdatesRepositoryImpl(
         limit: Long,
     ): Flow<List<UpdatesWithRelations>> {
         return databaseHandler.subscribeToList {
-            updatesViewQueries.getUpdatesByReadStatus(
-                read = read,
-                after = after,
-                limit = limit,
-                mapper = ::mapUpdatesWithRelations,
-            )
+            updatesViewQueries.byReadStatus(read, after, limit)
         }
+    }
+
+    private fun UpdatesViewQueries.byReadStatus(
+        read: Boolean,
+        after: Long,
+        limit: Long,
+    ): Query<UpdatesWithRelations> = if (read) {
+        getReadUpdates(after, limit, ::mapUpdatesWithRelations)
+    } else {
+        getUnreadUpdates(after, limit, ::mapUpdatesWithRelations)
     }
 
     private fun mapUpdatesWithRelations(

@@ -1,0 +1,148 @@
+DROP VIEW IF EXISTS libraryView;
+DROP VIEW IF EXISTS historyView;
+DROP VIEW IF EXISTS updatesView;
+
+ALTER TABLE history RENAME TO history_without_manga;
+CREATE TABLE history(
+    _id INTEGER NOT NULL PRIMARY KEY,
+    chapter_id INTEGER NOT NULL UNIQUE,
+    last_read INTEGER,
+    time_read INTEGER NOT NULL,
+    manga_id INTEGER NOT NULL,
+    FOREIGN KEY(manga_id) REFERENCES mangas (_id) ON DELETE CASCADE,
+    FOREIGN KEY(chapter_id) REFERENCES chapters (_id)
+    ON DELETE CASCADE
+);
+
+INSERT INTO history (_id, chapter_id, last_read, time_read, manga_id)
+SELECT old._id, old.chapter_id, old.last_read, old.time_read, chapters.manga_id
+FROM history_without_manga old
+JOIN chapters ON chapters._id = old.chapter_id
+JOIN mangas ON mangas._id = chapters.manga_id;
+
+DROP TABLE history_without_manga;
+
+CREATE INDEX idx_history_last_read ON history(last_read);
+CREATE INDEX idx_history_manga_last_read ON history(manga_id, last_read DESC);
+
+CREATE TRIGGER update_history_manga_id_on_chapter_move
+AFTER UPDATE OF manga_id ON chapters
+FOR EACH ROW
+WHEN old.manga_id != new.manga_id
+BEGIN
+    UPDATE history SET manga_id = new.manga_id WHERE chapter_id = new._id;
+END;
+
+CREATE INDEX idx_mangas_source_url ON mangas(source, url);
+CREATE INDEX idx_chapters_manga_url ON chapters(manga_id, url);
+CREATE INDEX idx_chapters_fetch_date ON chapters(date_fetch DESC);
+CREATE INDEX idx_chapters_unread_fetch_date ON chapters(date_fetch DESC) WHERE read = 0;
+
+DELETE FROM excluded_scanlators
+WHERE rowid NOT IN (
+    SELECT min(rowid) FROM excluded_scanlators GROUP BY manga_id, scanlator
+);
+DROP INDEX IF EXISTS excluded_scanlators_manga_id_index;
+CREATE UNIQUE INDEX idx_excluded_scanlators_manga_scanlator ON excluded_scanlators(manga_id, scanlator);
+
+DELETE FROM mangas_categories
+WHERE _id NOT IN (
+    SELECT max(_id) FROM mangas_categories GROUP BY manga_id, category_id
+);
+DROP INDEX IF EXISTS idx_mangas_categories_manga_id;
+CREATE UNIQUE INDEX idx_mangas_categories_manga_category ON mangas_categories(manga_id, category_id);
+
+CREATE VIEW libraryView AS
+SELECT
+    M.*,
+    coalesce(C.total, 0) AS totalCount,
+    coalesce(C.readCount, 0) AS readCount,
+    coalesce(C.latestUpload, 0) AS latestUpload,
+    coalesce(C.fetchedAt, 0) AS chapterFetchedAt,
+    coalesce(
+        CASE WHEN EXISTS (SELECT 1 FROM excluded_scanlators WHERE manga_id = M._id)
+        THEN (
+            SELECT max(H.last_read)
+            FROM history H JOIN chapters CH ON H.chapter_id = CH._id
+            WHERE H.manga_id = M._id
+            AND NOT EXISTS (
+                SELECT 1 FROM excluded_scanlators
+                WHERE manga_id = M._id AND scanlator = CH.scanlator
+            )
+        )
+        ELSE (SELECT max(H.last_read) FROM history H WHERE H.manga_id = M._id)
+        END,
+        0
+    ) AS lastRead,
+    coalesce(C.bookmarkCount, 0) AS bookmarkCount,
+    coalesce(MC.category_id, 0) AS category
+FROM mangas M
+LEFT JOIN(
+    SELECT
+        chapters.manga_id,
+        count(*) AS total,
+        sum(read) AS readCount,
+        coalesce(max(chapters.date_upload), 0) AS latestUpload,
+        coalesce(max(chapters.date_fetch), 0) AS fetchedAt,
+        sum(chapters.bookmark) AS bookmarkCount
+    FROM chapters
+    LEFT JOIN excluded_scanlators
+    ON chapters.manga_id = excluded_scanlators.manga_id
+    AND chapters.scanlator = excluded_scanlators.scanlator
+    WHERE excluded_scanlators.scanlator IS NULL
+    AND chapters.manga_id IN (SELECT _id FROM mangas WHERE favorite = 1)
+    GROUP BY chapters.manga_id
+) AS C
+ON M._id = C.manga_id
+LEFT JOIN mangas_categories AS MC
+ON MC.manga_id = M._id
+WHERE M.favorite = 1;
+
+CREATE VIEW historyView AS
+SELECT
+    history._id AS id,
+    mangas._id AS mangaId,
+    chapters._id AS chapterId,
+    mangas.title,
+    mangas.thumbnail_url AS thumbnailUrl,
+    mangas.source,
+    mangas.favorite,
+    mangas.cover_last_modified,
+    chapters.chapter_number AS chapterNumber,
+    history.last_read AS readAt,
+    history.time_read AS readDuration,
+    max_last_read.last_read AS maxReadAt,
+    max_last_read.chapter_id AS maxReadAtChapterId
+FROM mangas
+JOIN chapters
+ON mangas._id = chapters.manga_id
+JOIN history
+ON chapters._id = history.chapter_id
+JOIN (
+    SELECT manga_id, chapter_id, MAX(last_read) AS last_read
+    FROM history
+    GROUP BY manga_id
+) AS max_last_read
+ON chapters.manga_id = max_last_read.manga_id;
+
+CREATE VIEW updatesView AS
+SELECT
+    mangas._id AS mangaId,
+    coalesce(mangas.custom_title, mangas.title) AS mangaTitle,
+    chapters._id AS chapterId,
+    chapters.name AS chapterName,
+    chapters.scanlator,
+    chapters.read,
+    chapters.bookmark,
+    chapters.last_page_read,
+    mangas.source,
+    mangas.favorite,
+    mangas.thumbnail_url AS thumbnailUrl,
+    mangas.cover_last_modified AS coverLastModified,
+    chapters.date_upload AS dateUpload,
+    chapters.date_fetch AS datefetch
+FROM mangas JOIN chapters
+ON mangas._id = chapters.manga_id
+WHERE favorite = 1
+AND date_fetch > date_added
+ORDER BY date_fetch DESC;

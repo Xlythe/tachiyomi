@@ -2,6 +2,7 @@ import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 
 plugins {
     id("com.android.application")
+    alias(libs.plugins.metro)
     id("com.mikepenz.aboutlibraries.plugin")
     kotlin("android")
     kotlin("plugin.serialization")
@@ -135,6 +136,7 @@ android {
 }
 
 dependencies {
+    implementation(libs.metro.runtime)
     implementation(project(":i18n"))
     implementation(project(":core"))
     implementation(project(":core-metadata"))

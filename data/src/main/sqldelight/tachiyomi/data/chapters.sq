@@ -21,6 +21,9 @@ CREATE TABLE chapters(
 CREATE INDEX chapters_manga_id_index ON chapters(manga_id);
 CREATE INDEX chapters_unread_by_manga_index ON chapters(manga_id, read) WHERE read = 0;
 CREATE INDEX idx_chapters_url ON chapters(url);
+CREATE INDEX idx_chapters_manga_url ON chapters(manga_id, url);
+CREATE INDEX idx_chapters_fetch_date ON chapters(date_fetch DESC);
+CREATE INDEX idx_chapters_unread_fetch_date ON chapters(date_fetch DESC) WHERE read = 0;
 
 CREATE TRIGGER update_last_modified_at_chapters
 AFTER UPDATE ON chapters
@@ -29,6 +32,14 @@ BEGIN
   UPDATE chapters
   SET last_modified_at = strftime('%s', 'now')
   WHERE _id = new._id;
+END;
+
+CREATE TRIGGER update_history_manga_id_on_chapter_move
+AFTER UPDATE OF manga_id ON chapters
+FOR EACH ROW
+WHEN old.manga_id != new.manga_id
+BEGIN
+    UPDATE history SET manga_id = new.manga_id WHERE chapter_id = new._id;
 END;
 
 getChapterById:
@@ -49,7 +60,7 @@ AND (
 );
 
 getScanlatorsByMangaId:
-SELECT scanlator
+SELECT DISTINCT scanlator
 FROM chapters
 WHERE manga_id = :mangaId;
 
@@ -58,11 +69,6 @@ SELECT *
 FROM chapters
 WHERE bookmark
 AND manga_id = :mangaId;
-
-getChapterByUrl:
-SELECT *
-FROM chapters
-WHERE url = :chapterUrl;
 
 getChapterByUrlAndMangaId:
 SELECT *

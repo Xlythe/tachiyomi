@@ -5,6 +5,7 @@ import eu.kanade.tachiyomi.ui.reader.filter.ReaderChapterReview
 import eu.kanade.tachiyomi.ui.reader.filter.ReaderChapterReviewStore
 import eu.kanade.tachiyomi.ui.reader.filter.ReaderChapterSizePolicy
 import eu.kanade.tachiyomi.ui.reader.filter.ReaderImageRules
+import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.InputStream
 import java.util.concurrent.atomic.AtomicReference
 
@@ -17,6 +18,9 @@ open class ReaderPage(
 
     @Volatile var originalStream: (() -> InputStream)? = stream
         private set
+
+    /** Geometry for a placeholder while the image is still downloading. */
+    internal val downloadDimensions = MutableStateFlow<Pair<Int, Int>?>(null)
 
     var stream: (() -> InputStream)?
         get() = originalPage.originalStream?.let { original ->

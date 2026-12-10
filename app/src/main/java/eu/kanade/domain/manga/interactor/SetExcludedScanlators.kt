@@ -16,7 +16,7 @@ class SetExcludedScanlators(
                 excluded_scanlatorsQueries.insert(mangaId, scanlator)
             }
             val toRemove = currentExcluded.minus(excludedScanlators)
-            excluded_scanlatorsQueries.remove(mangaId, toRemove)
+            if (toRemove.isNotEmpty()) excluded_scanlatorsQueries.remove(mangaId, toRemove)
         }
     }
 }

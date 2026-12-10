@@ -269,7 +269,7 @@ class MangaRestorer(
         restoreCategories(manga, categories, backupCategories)
         restoreChapters(manga, chapters)
         restoreTracking(manga, tracks)
-        restoreHistory(history)
+        restoreHistory(manga.id, history)
         updateManga.awaitUpdateFetchInterval(manga, now, currentFetchWindow)
         return manga
     }
@@ -308,41 +308,26 @@ class MangaRestorer(
         }
     }
 
-    private suspend fun restoreHistory(backupHistory: List<BackupHistory>) {
-        val toUpdate = backupHistory.mapNotNull { history ->
-            val dbHistory = handler.awaitOneOrNull { historyQueries.getHistoryByChapterUrl(history.url) }
-            val item = history.getHistoryImpl()
+    private suspend fun restoreHistory(mangaId: Long, backupHistory: List<BackupHistory>) {
+        if (backupHistory.isEmpty()) return
 
-            if (dbHistory == null) {
-                val chapter = handler.awaitOneOrNull { chaptersQueries.getChapterByUrl(history.url) }
-                return@mapNotNull if (chapter == null) {
-                    // Chapter doesn't exist; skip
-                    null
-                } else {
-                    // New history entry
-                    item.copy(chapterId = chapter._id)
-                }
-            }
+        handler.await(true) {
+            val chaptersByUrl = chaptersQueries.getChaptersByMangaId(mangaId, 0L).executeAsList()
+                .associateBy { it.url }
+            val existingHistory = historyQueries.getHistoryByMangaId(mangaId).executeAsList()
+                .associateBy { it.chapter_id }
 
-            // Update history entry
-            item.copy(
-                id = dbHistory._id,
-                chapterId = dbHistory.chapter_id,
-                readAt = max(item.readAt?.time ?: 0L, dbHistory.last_read?.time ?: 0L)
+            backupHistory.groupBy { it.url }.forEach { (url, entries) ->
+                val chapter = chaptersByUrl[url] ?: return@forEach
+                val existing = existingHistory[chapter._id]
+                val restored = entries.map { it.getHistoryImpl() }
+                val readAt = max(restored.maxOf { it.readAt?.time ?: 0L }, existing?.last_read?.time ?: 0L)
                     .takeIf { it > 0L }
-                    ?.let { Date(it) },
-                readDuration = max(item.readDuration, dbHistory.time_read) - dbHistory.time_read,
-            )
-        }
-
-        if (toUpdate.isNotEmpty()) {
-            handler.await(true) {
-                toUpdate.forEach {
-                    historyQueries.upsert(
-                        it.chapterId,
-                        it.readAt,
-                        it.readDuration,
-                    )
+                    ?.let(::Date)
+                val elapsed = existing?.time_read ?: 0L
+                val additionalDuration = (restored.maxOf { it.readDuration } - elapsed).coerceAtLeast(0L)
+                if (existing == null || existing.last_read != readAt || additionalDuration > 0L) {
+                    historyQueries.upsert(chapterId = chapter._id, readAt = readAt, time_read = additionalDuration)
                 }
             }
         }

@@ -13,24 +13,25 @@ class SetMangaDefaultChapterFlags(
 ) {
 
     suspend fun await(manga: Manga) {
-        withNonCancellableContext {
-            with(libraryPreferences) {
-                setMangaChapterFlags.awaitSetAllFlags(
-                    mangaId = manga.id,
-                    unreadFilter = filterChapterByRead().get(),
-                    downloadedFilter = filterChapterByDownloaded().get(),
-                    bookmarkedFilter = filterChapterByBookmarked().get(),
-                    sortingMode = sortChapterBySourceOrNumber().get(),
-                    sortingDirection = sortChapterByAscendingOrDescending().get(),
-                    displayMode = displayChapterByNameOrNumber().get(),
-                )
-            }
-        }
+        withNonCancellableContext { update(listOf(manga.id)) }
     }
 
     suspend fun awaitAll() {
-        withNonCancellableContext {
-            getFavorites.await().forEach { await(it) }
+        withNonCancellableContext { update(getFavorites.await().map { it.id }) }
+    }
+
+    private suspend fun update(mangaIds: List<Long>) {
+        if (mangaIds.isEmpty()) return
+        with(libraryPreferences) {
+            setMangaChapterFlags.awaitSetAllFlags(
+                mangaIds = mangaIds,
+                unreadFilter = filterChapterByRead().get(),
+                downloadedFilter = filterChapterByDownloaded().get(),
+                bookmarkedFilter = filterChapterByBookmarked().get(),
+                sortingMode = sortChapterBySourceOrNumber().get(),
+                sortingDirection = sortChapterByAscendingOrDescending().get(),
+                displayMode = displayChapterByNameOrNumber().get(),
+            )
         }
     }
 }

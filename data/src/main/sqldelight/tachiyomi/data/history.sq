@@ -5,12 +5,14 @@ CREATE TABLE history(
     chapter_id INTEGER NOT NULL UNIQUE,
     last_read INTEGER AS Date,
     time_read INTEGER NOT NULL,
+    manga_id INTEGER NOT NULL,
+    FOREIGN KEY(manga_id) REFERENCES mangas (_id) ON DELETE CASCADE,
     FOREIGN KEY(chapter_id) REFERENCES chapters (_id)
     ON DELETE CASCADE
 );
 
-CREATE INDEX history_history_chapter_id_index ON history(chapter_id);
 CREATE INDEX idx_history_last_read ON history(last_read);
+CREATE INDEX idx_history_manga_last_read ON history(manga_id, last_read DESC);
 
 getHistoryByMangaId:
 SELECT
@@ -19,26 +21,13 @@ H.chapter_id,
 H.last_read,
 H.time_read
 FROM history H
-JOIN chapters C
-ON H.chapter_id = C._id
-WHERE C.manga_id = :mangaId AND C._id = H.chapter_id;
-
-getHistoryByChapterUrl:
-SELECT
-H._id,
-H.chapter_id,
-H.last_read,
-H.time_read
-FROM history H
-JOIN chapters C
-ON H.chapter_id = C._id
-WHERE C.url = :chapterUrl AND C._id = H.chapter_id;
+WHERE H.manga_id = :mangaId;
 
 getHistoryWithChapterUrlByMangaId:
 SELECT C.url, H.last_read, H.time_read
 FROM history H
 JOIN chapters C ON H.chapter_id = C._id
-WHERE C.manga_id = :mangaId;
+WHERE H.manga_id = :mangaId;
 
 resetHistoryById:
 UPDATE history
@@ -48,15 +37,7 @@ WHERE _id = :historyId;
 resetHistoryByMangaId:
 UPDATE history
 SET last_read = 0
-WHERE _id IN (
-    SELECT H._id
-    FROM mangas M
-    INNER JOIN chapters C
-    ON M._id = C.manga_id
-    INNER JOIN history H
-    ON C._id = H.chapter_id
-    WHERE M._id = :mangaId
-);
+WHERE manga_id = :mangaId;
 
 removeAllHistory:
 DELETE FROM history;
@@ -66,14 +47,15 @@ DELETE FROM history
 WHERE last_read = 0;
 
 upsert:
-INSERT INTO history(chapter_id, last_read, time_read)
-VALUES (:chapterId, :readAt, :time_read)
+INSERT INTO history(chapter_id, last_read, time_read, manga_id)
+SELECT _id, :readAt, :time_read, manga_id
+FROM chapters
+WHERE _id = :chapterId
 ON CONFLICT(chapter_id)
 DO UPDATE
 SET
-    last_read = :readAt,
-    time_read = time_read + :time_read
-WHERE chapter_id = :chapterId;
+    last_read = excluded.last_read,
+    time_read = history.time_read + excluded.time_read;
 
 getReadDuration:
 SELECT coalesce(sum(time_read), 0)

@@ -172,14 +172,18 @@ internal class HttpPageLoader(
                 page.imageUrl = source.getImageUrl(page)
             }
             val imageUrl = page.imageUrl!!
+            page.downloadDimensions.value = null
 
             val imageFile = chapterCache.getImageFile(imageUrl) ?: run {
                 page.status = Page.State.DOWNLOAD_IMAGE
                 val imageResponse = source.getImage(page)
-                chapterCache.putImageToCache(imageUrl, imageResponse)
+                chapterCache.putImageToCache(imageUrl, imageResponse) { width, height ->
+                    page.downloadDimensions.value = width to height
+                }
             }
 
             page.stream = { imageFile.inputStream() }
+            page.displayDimensions = page.downloadDimensions.value
             page.status = Page.State.READY
         } catch (e: Throwable) {
             if (e is CancellationException) throw e

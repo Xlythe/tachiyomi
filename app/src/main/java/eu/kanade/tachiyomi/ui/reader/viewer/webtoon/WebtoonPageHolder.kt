@@ -187,9 +187,14 @@ class WebtoonPageHolder(
                     Page.State.LOAD_PAGE -> setLoading()
                     Page.State.DOWNLOAD_IMAGE -> {
                         setDownloading()
-                        page.progressFlow.collectLatest { value ->
-                            progressIndicator.setProgress(value)
-                        }
+                        val token = geometry.begin()
+                        combine(page.progressFlow, page.downloadDimensions) { progress, bounds -> progress to bounds }
+                            .collect { (progress, bounds) ->
+                                progressIndicator.setProgress(progress)
+                                if (page.displayDimensions == null && bounds != null) {
+                                    geometry.metadata(token, bounds.first, bounds.second)
+                                }
+                            }
                     }
                     Page.State.READY -> setImage()
                     Page.State.ERROR -> setError()
