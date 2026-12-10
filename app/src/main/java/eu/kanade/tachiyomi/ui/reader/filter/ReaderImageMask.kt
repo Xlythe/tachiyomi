@@ -245,6 +245,8 @@ internal class ReaderImageMask(
                 sample.width,
                 sample.height,
                 outline.map { ImagePoint((it.x - patch.left) / sx, (it.y - patch.top) / sy) },
+                atLeftEdge = patch.left == 0,
+                atRightEdge = patch.right == width,
             )?.map { ImagePoint(it.x * sx + patch.left, it.y * sy + patch.top) }
         } finally {
             sample.recycle()
@@ -254,7 +256,8 @@ internal class ReaderImageMask(
     /** Reconstruct the selected pixels using the surrounding image. */
     fun renderWatermark(area: Rect, legacy: Boolean = false, outline: List<ImagePoint>? = null): ByteArray {
         require(width.toLong() * height <= 40_000_000) { "Image too large to filter safely" }
-        require(area.left > 0 && area.top >= 0 && area.right < width && area.bottom <= height)
+        val inset = if (outline == null) 1 else 0
+        require(area.left >= inset && area.top >= 0 && area.right <= width - inset && area.bottom <= height)
         require(area.width() > 1 && area.height() > 1 && area.width().toLong() * area.height() <= 1_000_000)
         require(
             outline == null || !legacy && outline.size in 3..256 && outline.all {

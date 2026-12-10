@@ -37,14 +37,100 @@ internal fun watermarkPolygon(width: Int, height: Int, points: List<ImagePoint>)
 
 /** Snap only to an enclosed component whose boundary holds at two colour thresholds. */
 internal object ReaderWatermarkSnap {
-    fun find(pixels: IntArray, width: Int, height: Int, lasso: List<ImagePoint>): List<ImagePoint>? {
+    fun find(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        lasso: List<ImagePoint>,
+        atLeftEdge: Boolean = false,
+        atRightEdge: Boolean = false,
+    ): List<ImagePoint>? {
         if (width < 8 || height < 8 || lasso.size < 3) return null
         val inside = watermarkPolygon(width, height, lasso)
+        val banner = BannerEdges(pixels, inside, width, height).find(atLeftEdge, atRightEdge)
+        if (banner != null) return banner
         val first = component(pixels, width, height, inside, 22) ?: return null
         val second = component(pixels, width, height, inside, 34) ?: return null
         val union = first.indices.count { first[it] || second[it] }
         if (first.indices.count { first[it] && second[it] } < union * 0.8f) return null
         return outline(second, width, height)
+    }
+
+    /** Credit banners can contain many colours internally, but have coherent edges on the perimeter. */
+    private class BannerEdges(val pixels: IntArray, val inside: BooleanArray, val width: Int, val height: Int) {
+        private data class Edge(val coordinate: Int, val score: Int)
+
+        fun find(atLeftEdge: Boolean, atRightEdge: Boolean): List<ImagePoint>? {
+            val rows = peaks(1 until height) { y -> line(y, 0, width, horizontal = true, minimum = width / 2) }
+            val area = inside.count { it }
+            var best: List<ImagePoint>? = null
+            var bestScore = 0
+            for (top in rows) for (bottom in rows) {
+                val span = bottom.coordinate - top.coordinate
+                if (span !in 8..(height * 3 / 4)) continue
+                val first = top.coordinate + maxOf(1, span / 8)
+                val last = bottom.coordinate - maxOf(1, span / 8)
+                val columns = peaks(1 until width) { x -> line(x, first, last, horizontal = false, last - first) }
+                val lefts = if (atLeftEdge) columns + Edge(0, 0) else columns
+                val rights = if (atRightEdge) columns + Edge(width, 0) else columns
+                for (left in lefts) for (right in rights) {
+                    val across = right.coordinate - left.coordinate
+                    if (across < maxOf(width / 2, span * 3 / 2) || across * span !in area / 9..area * 3 / 4) continue
+                    if (left.score == 0 && right.score == 0) continue
+                    val topScore = line(top.coordinate, left.coordinate, right.coordinate, true, across)
+                    val bottomScore = line(bottom.coordinate, left.coordinate, right.coordinate, true, across)
+                    if (topScore == 0 || bottomScore == 0) continue
+                    val score = topScore + bottomScore + left.score + right.score
+                    if (score <= bestScore) continue
+                    bestScore = score
+                    val l = left.coordinate.toDouble()
+                    val r = right.coordinate.toDouble()
+                    val t = top.coordinate.toDouble()
+                    val b = bottom.coordinate.toDouble()
+                    best = listOf(ImagePoint(l, t), ImagePoint(r, t), ImagePoint(r, b), ImagePoint(l, b))
+                }
+            }
+            return best
+        }
+
+        private fun peaks(range: IntRange, measure: (Int) -> Int): List<Edge> {
+            val found = mutableListOf<Edge>()
+            val sorted = range.map { Edge(it, measure(it)) }.sortedByDescending { it.score }
+            for (edge in sorted) {
+                if (edge.score == 0 || found.size == 5) break
+                if (found.none { abs(it.coordinate - edge.coordinate) <= 2 }) found += edge
+            }
+            return found
+        }
+
+        private fun line(position: Int, start: Int, end: Int, horizontal: Boolean, minimum: Int): Int {
+            val stride = if (horizontal) width else 1
+            val step = if (horizontal) 1 else width
+            val direction = IntArray(6)
+            var sampled = 0
+            var contrast = 0
+            for (i in start until end) {
+                val before = (position - 1) * stride + i * step
+                val after = before + stride
+                if (!inside[before] && !inside[after]) continue
+                sampled++
+                val a = pixels[before]
+                val b = pixels[after]
+                val red = ((b ushr 16) and 255) - ((a ushr 16) and 255)
+                val green = ((b ushr 8) and 255) - ((a ushr 8) and 255)
+                val blue = (b and 255) - (a and 255)
+                if (red >= 9) direction[0]++
+                if (red <= -9) direction[1]++
+                if (green >= 9) direction[2]++
+                if (green <= -9) direction[3]++
+                if (blue >= 9) direction[4]++
+                if (blue <= -9) direction[5]++
+                contrast += maxOf(abs(red), abs(green), abs(blue)).coerceAtMost(80)
+            }
+            val support = direction.max()
+            if (sampled < minimum * 9 / 10 || support < sampled * 0.72 || contrast < sampled * 13) return 0
+            return contrast * support / (sampled * sampled)
+        }
     }
 
     private inline fun neighbors(p: Int, w: Int, h: Int, visit: (Int) -> Unit) {

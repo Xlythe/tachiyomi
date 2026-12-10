@@ -222,7 +222,7 @@ private fun ReaderImageMaskDialogContent(
                 guessedToken = null
             }
 
-            fun watermarkArea(): Rect? = editor.selection?.pixels(sourceWidth, height)?.let {
+            fun watermarkArea(): Rect? = editor.selectionPixels(sourceWidth, height)?.let {
                 Rect(it.left, it.top, it.right, it.bottom)
             }
 
@@ -243,7 +243,9 @@ private fun ReaderImageMaskDialogContent(
                         return@launch
                     }
                     val bounds = watermarkBounds(snapped)
-                    if (bounds.pixels(sourceWidth, height) != null) updateEditor(editor.select(bounds, snapped), points)
+                    if (bounds.pixels(sourceWidth, height, allowSideEdges = true) != null) {
+                        updateEditor(editor.select(bounds, snapped), points)
+                    }
                 }
             }
 

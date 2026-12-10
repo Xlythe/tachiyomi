@@ -18,18 +18,20 @@ internal data class ImageBounds(val left: Double, val top: Double, val right: Do
         require(left <= right && top <= bottom)
     }
 
-    fun pixels(width: Int, height: Int): ImagePixels? {
+    fun pixels(width: Int, height: Int, allowSideEdges: Boolean = false): ImagePixels? {
         if (width < 4 || height < 2 || width.toLong() * height > 40_000_000) return null
-        val l = left.roundToInt().coerceIn(1, width - 1)
-        val r = right.roundToInt().coerceIn(1, width - 1)
+        val inset = if (allowSideEdges) 0 else 1
+        val l = left.roundToInt().coerceIn(inset, width - inset)
+        val r = right.roundToInt().coerceIn(inset, width - inset)
         val t = top.roundToInt().coerceIn(0, height)
         val b = bottom.roundToInt().coerceIn(0, height)
         if (r - l < 2 || b - t < 2 || (r - l).toLong() * (b - t) > 1_000_000) return null
         return ImagePixels(l, t, r, b)
     }
 
-    fun shifted(dx: Double, dy: Double, width: Int, height: Int): ImageBounds {
-        val x = dx.coerceIn(1 - left, width - 1 - right)
+    fun shifted(dx: Double, dy: Double, width: Int, height: Int, allowSideEdges: Boolean = false): ImageBounds {
+        val inset = if (allowSideEdges) 0 else 1
+        val x = dx.coerceIn(inset - left, width - inset - right)
         val y = dy.coerceIn(-top, height - bottom)
         return ImageBounds(left + x, top + y, right + x, bottom + y)
     }
@@ -190,7 +192,7 @@ internal data class ReaderWatermarkEditor(
 
     fun shiftSelection(dx: Double, dy: Double, width: Int, height: Int): ReaderWatermarkEditor {
         val area = selection ?: return this
-        val moved = area.shifted(dx, dy, width, height)
+        val moved = area.shifted(dx, dy, width, height, allowSideEdges = outline != null)
         return select(
             moved,
             outline?.map { ImagePoint(it.x + moved.left - area.left, it.y + moved.top - area.top) },
@@ -213,8 +215,10 @@ internal data class ReaderWatermarkEditor(
         )
     }
 
+    fun selectionPixels(width: Int, height: Int) = selection?.pixels(width, height, allowSideEdges = outline != null)
+
     fun requestPreview(width: Int, height: Int): ReaderWatermarkEditor {
-        val area = selection?.pixels(width, height) ?: return this
+        val area = selectionPixels(width, height) ?: return this
         if (closed || gesturing || imageKey.isEmpty()) return this
         val next = serial + 1
         return copy(serial = next, pending = Preview(imageKey, revision, next, area, outline), ready = null)
@@ -230,7 +234,7 @@ internal data class ReaderWatermarkEditor(
             ready?.let {
                 it.imageKey == imageKey &&
                     it.revision == revision &&
-                    it.area == selection?.pixels(width, height) && it.outline == outline
+                    it.area == selectionPixels(width, height) && it.outline == outline
             }
                 == true
             )

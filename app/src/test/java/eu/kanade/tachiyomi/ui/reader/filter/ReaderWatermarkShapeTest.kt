@@ -42,4 +42,25 @@ class ReaderWatermarkShapeTest {
         }
         assertNull(ReaderWatermarkSnap.find(cutByLasso, width, height, lasso))
     }
+
+    @Test
+    fun snapsAPrintedBannerAtThePageEdgeAndKeepsItsFullMask() {
+        val lettering = 0xffc9d0d6.toInt()
+        val pixels = IntArray(width * height) {
+            val x = it % width
+            val y = it / width
+            when {
+                x in 8..36 && y in 19..23 && x % 4 < 2 -> lettering
+                x < 44 && y in 15..28 -> 0xff1c3c6b.toInt()
+                else -> background
+            }
+        }
+        val toPageEdge = lasso.map { if (it.x == 3.0) ImagePoint(0.0, it.y) else it }
+        val outline = requireNotNull(ReaderWatermarkSnap.find(pixels, width, height, toPageEdge, atLeftEdge = true))
+        val bounds = watermarkBounds(outline)
+        assertEquals(ImageBounds(0.0, 15.0, 44.0, 29.0), bounds)
+        assertEquals(ImagePixels(0, 15, 44, 29), bounds.pixels(width, height, allowSideEdges = true))
+        assertTrue(watermarkPolygon(width, height, outline)[15 * width])
+        assertNull(ReaderWatermarkSnap.find(pixels, width, height, lasso))
+    }
 }
