@@ -36,6 +36,7 @@ internal class ReaderImageMask(
     }
     val width = bounds.outWidth
     val height = bounds.outHeight
+    val isPng get() = bounds.outMimeType == "image/png"
 
     init { require(width > 0 && height > 0) { "Unsupported image" } }
 

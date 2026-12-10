@@ -55,7 +55,7 @@ object ReaderImageRules {
     private lateinit var fingerprints: ReaderRuleFingerprintCache
     private data class WholePixels(val probe: Int, val probeHash: String, val pixelsHash: String)
     private val wholePixelEvidenceCache = LinkedHashMap<String, WholePixels>(128, 0.75f, true)
-    internal val matcherVersion = "legacy48-strip64-v6-contained-local-edits|${Build.FINGERPRINT}"
+    internal val matcherVersion = "legacy48-strip64-v7-contained-local-edits|${Build.FINGERPRINT}"
     private data class CheckedSnapshot(
         val revision: Long,
         val rules: List<JSONObject>,
@@ -421,8 +421,6 @@ object ReaderImageRules {
                 ReaderCheckedStore.Key(digest, snapshot.corpus, matcherVersion),
                 snapshot.proofs,
             ) ?: listOf(
-                "legacy48-strip64-v5-contained",
-                "legacy48-strip64-v4-exactwhole-thin192-v1",
                 "legacy48-strip64-v3-thin192-v1",
                 "legacy48-strip64-v2-complete",
             ).firstNotNullOfOrNull { old ->
@@ -705,9 +703,12 @@ object ReaderImageRules {
             if (normalizedHeight in 3..11 && (whole || anchor in setOf("top", "bottom"))) {
                 // This class cannot pass the legacy12-row minimum. Increase evidence resolution,
                 // not error tolerance, and never search arbitrary interior artwork for a thin band.
+                val sampleWidth = candidate.getInt("width")
+                val scaledHeight = (bandHeight * image.width.toFloat() / sampleWidth).roundToInt()
+                // For a thin PNG at the original scale, the exact pixel check already
+                // distinguishes tiny changes that disappear in the reduced signature.
+                if (whole && (scaledHeight != image.height || image.isPng && sampleWidth == image.width)) continue
                 val detailed = detailedSample(candidate) ?: continue
-                val scaledHeight = (bandHeight * image.width.toFloat() / candidate.getInt("width")).roundToInt()
-                if (whole && scaledHeight != image.height) continue
                 val start = if (whole || anchor == "top") 0 else image.height - scaledHeight
                 val end = start + scaledHeight
                 if (start < 0 || end > image.height || start >= end) continue
