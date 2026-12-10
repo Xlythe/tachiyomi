@@ -55,7 +55,7 @@ object ReaderImageRules {
     private lateinit var fingerprints: ReaderRuleFingerprintCache
     private data class WholePixels(val probe: Int, val probeHash: String, val pixelsHash: String)
     private val wholePixelEvidenceCache = LinkedHashMap<String, WholePixels>(128, 0.75f, true)
-    internal val matcherVersion = "legacy48-strip64-v5-contained|${Build.FINGERPRINT}"
+    internal val matcherVersion = "legacy48-strip64-v6-contained-local-edits|${Build.FINGERPRINT}"
     private data class CheckedSnapshot(
         val revision: Long,
         val rules: List<JSONObject>,
@@ -421,6 +421,7 @@ object ReaderImageRules {
                 ReaderCheckedStore.Key(digest, snapshot.corpus, matcherVersion),
                 snapshot.proofs,
             ) ?: listOf(
+                "legacy48-strip64-v5-contained",
                 "legacy48-strip64-v4-exactwhole-thin192-v1",
                 "legacy48-strip64-v3-thin192-v1",
                 "legacy48-strip64-v2-complete",
@@ -733,6 +734,7 @@ object ReaderImageRules {
             if (whole && target.height == sample.height &&
                 abs(image.height - bandHeight * scale) <= maxOf(1f, image.height * 0.005f) &&
                 (target.agrees(sample, 0, 0, sample.height) ||
+                    target.agrees(sample, 0, 0, sample.height, allowLocalEdits = true) ||
                     smoothedTarget.agrees(sample.smoothed(), 0, 0, sample.height))
             ) {
                 bands += 0 until target.height

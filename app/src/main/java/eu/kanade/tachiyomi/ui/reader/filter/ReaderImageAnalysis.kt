@@ -42,7 +42,13 @@ internal class ReaderImageSignature(val pixels: IntArray, val width: Int = 48) {
     fun slice(top: Int, bottom: Int) = ReaderImageSignature(pixels.copyOfRange(top * width, bottom * width), width)
 
     /** Require texture and agreement across the complete proposed removal, including its edges. */
-    fun agrees(other: ReaderImageSignature, start: Int, otherStart: Int, rows: Int): Boolean {
+    fun agrees(
+        other: ReaderImageSignature,
+        start: Int,
+        otherStart: Int,
+        rows: Int,
+        allowLocalEdits: Boolean = false,
+    ): Boolean {
         if (width != other.width ||
             rows < 12 ||
             start < 0 ||
@@ -55,6 +61,9 @@ internal class ReaderImageSignature(val pixels: IntArray, val width: Int = 48) {
         var error = 0L
         var detail = 0L
         var bad = 0
+        val localEdits = allowLocalEdits && rows >= 18
+        var editedRows = 0
+        var consecutiveEdits = 0
         for (y in 0 until rows) {
             var rowError = 0L
             for (x in 0 until width) {
@@ -68,11 +77,22 @@ internal class ReaderImageSignature(val pixels: IntArray, val width: Int = 48) {
                 }
                 if (colourError(a, b) > 36) bad++
             }
-            // A close average cannot excuse a strip of unrelated story at a boundary.
-            if (rowError > width * 3 * 9) return false
+            if (rowError > width * 3 * 9) {
+                // Credits and issue numbers change on recurring cards. Require stable edges,
+                // repeated agreement between edits, and tighter overall colour agreement.
+                editedRows++
+                consecutiveEdits++
+                if (!localEdits || y < 2 || y >= rows - 2 || rowError > width * 3 * 25 ||
+                    editedRows > rows / 8 || consecutiveEdits > 2
+                ) return false
+            } else {
+                consecutiveEdits = 0
+            }
             error += rowError
         }
-        return error <= rows.toLong() * width * 3 * 5 && bad <= rows * width / 50 &&
+        val maxAverageError = if (localEdits) 4 else 5
+        val maxChangedPixels = if (localEdits) rows * width * 7 / 100 else rows * width / 50
+        return error <= rows.toLong() * width * 3 * maxAverageError && bad <= maxChangedPixels &&
             detail >= rows.toLong() * (width - 1) * 3 * 7
     }
 
@@ -84,7 +104,7 @@ internal class ReaderImageSignature(val pixels: IntArray, val width: Int = 48) {
             val start = sample.height - rows
             if (rowAgrees(sample, 0, start) &&
                 rowAgrees(sample, rows - 1, sample.height - 1) &&
-                agrees(sample, 0, start, rows)
+                (agrees(sample, 0, start, rows) || agrees(sample, 0, start, rows, allowLocalEdits = true))
             ) {
                 result += 0 until rows
                 break
@@ -94,7 +114,7 @@ internal class ReaderImageSignature(val pixels: IntArray, val width: Int = 48) {
             val start = height - rows
             if (rowAgrees(sample, start, 0) &&
                 rowAgrees(sample, height - 1, rows - 1) &&
-                agrees(sample, start, 0, rows)
+                (agrees(sample, start, 0, rows) || agrees(sample, start, 0, rows, allowLocalEdits = true))
             ) {
                 result += start until height
                 break
@@ -120,7 +140,9 @@ internal class ReaderImageSignature(val pixels: IntArray, val width: Int = 48) {
             if (!longer.rowAgrees(shorter, offset, 0) ||
                 !longer.rowAgrees(shorter, offset + shorter.height - 1, shorter.height - 1)
             ) continue
-            if (longer.agrees(shorter, offset, 0, shorter.height)) {
+            if (longer.agrees(shorter, offset, 0, shorter.height) ||
+                longer.agrees(shorter, offset, 0, shorter.height, allowLocalEdits = true)
+            ) {
                 matches += if (shorter === this) 0 until height else offset until offset + sample.height
                 if (shorter === this) break
             }

@@ -69,6 +69,24 @@ class ReaderImageAnalysisTest {
     }
 
     @Test
+    fun recurringCardAllowsSmallCreditChangesOnlyBetweenVerifiedEdges() {
+        val original = sample(64)
+        val updated = original.pixels.copyOf()
+        for (row in 30..31) for (x in 16..29) {
+            val i = row * original.width + x
+            updated[i] = updated[i] xor 0x404040
+        }
+        val newCredits = ReaderImageSignature(updated)
+
+        assertFalse(newCredits.agrees(original, 0, 0, original.height))
+        assertTrue(newCredits.agrees(original, 0, 0, original.height, allowLocalEdits = true))
+        assertEquals(listOf(0..63, 0..63), newCredits.edgeMatches(original))
+
+        for (x in 16..29) updated[x] = updated[x] xor 0x404040
+        assertFalse(ReaderImageSignature(updated).agrees(original, 0, 0, original.height, allowLocalEdits = true))
+    }
+
+    @Test
     fun unionsAdjacentAndOverlappingCropsWithoutRemovingTwice() {
         assertEquals(listOf(0..39, 80..99), ReaderImageSignature.merge(listOf(20..39, 0..19, 10..25, 80..99)))
     }
