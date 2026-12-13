@@ -17,51 +17,37 @@ class ReaderWatermarkEditorTest {
     }
 
     @Test
-    fun pinchNeverChangesSelectionOrPreviewIncludingEitherPointerHandoff() {
-        for (handoff in listOf(ImagePoint(1.0, 2.0), ImagePoint(90.0, 200.0))) {
-            val original = ready()
-            var state = original.begin(ImagePoint(12.0, 24.0)).navigate()
-            repeat(5) { state = state.move(handoff, true) }
-            state = state.finish()
-            assertEquals(original, state)
-        }
+    fun pinchNeverChangesSelectionOrPreviewAfterPointerHandoff() {
+        val original = ready()
+        var state = original.begin().navigate()
+        repeat(5) { state = state.move(true) }
+        assertEquals(original, state.finish())
     }
 
     @Test
     fun secondPointerAfterDrawingRollsBackDraftWithoutDiscardingReadyPreview() {
         val original = ready()
-        val drawing = original.begin(ImagePoint(50.0, 60.0)).move(ImagePoint(80.0, 100.0), true)
+        val drawing = original.begin().move(true)
         assertEquals(area, drawing.selection)
         assertFalse(drawing.canApply(101, 301))
-        assertEquals(original, drawing.navigate().move(ImagePoint(90.0, 200.0), true).finish())
+        assertEquals(original, drawing.navigate().move(true).finish())
     }
 
     @Test
     fun tapsJitterAndCancellationLeaveSelectionAndPreviewIntact() {
         val original = ready()
-        val pending = original.begin(ImagePoint(60.0, 80.0)).move(ImagePoint(60.1, 80.1), false)
-        assertNull(pending.draft)
+        val pending = original.begin().move(false)
+        assertEquals(ReaderWatermarkEditor.Phase.PENDING, pending.phase)
         assertEquals(original, pending.finish())
-        assertEquals(original, pending.move(ImagePoint(90.0, 120.0), true).cancelGesture())
+        assertEquals(original, pending.move(true).cancelGesture())
     }
 
     @Test
-    fun fourDragDirectionsCommitLastDisplayedBoundsWithoutFingerUpMovement() {
-        for (a in listOf(
-            ImagePoint(10.0, 20.0),
-            ImagePoint(40.0, 50.0),
-            ImagePoint(10.0, 50.0),
-            ImagePoint(40.0, 20.0),
-        )) {
-            val b = ImagePoint(50 - a.x, 70 - a.y)
-            val drawing = ReaderWatermarkEditor("image").begin(a).move(b, true)
-            val displayed = drawing.displayedSelection
-            val finished = drawing.finish()
-            assertEquals(area, displayed)
-            assertEquals(displayed, finished.selection)
-            assertEquals(ReaderWatermarkEditor.Phase.IDLE, finished.phase)
-            assertEquals(finished, finished.finish())
-            assertNull(finished.ready)
+    fun openDragNeverCreatesAnOvalOrReplacesAPreviousSelection() {
+        for (original in listOf(ReaderWatermarkEditor("image"), ready())) {
+            val drawing = original.begin().move(true)
+            assertEquals(original, drawing.finish())
+            assertEquals(original, drawing.finish(area))
         }
     }
 
@@ -82,10 +68,22 @@ class ReaderWatermarkEditorTest {
             points.drop(1).forEach(trace::append)
             val bounds = trace.enclosedBounds(points.first())
             assertEquals(area, bounds)
-            val editor = ReaderWatermarkEditor("image").begin(points.first()).move(points.last(), true)
-            assertEquals(area, editor.finish(bounds).selection)
-            assertNull(editor.navigate().finish(bounds).selection)
+            val editor = ReaderWatermarkEditor("image").begin().move(true)
+            val finished = editor.finish(bounds, trace.snapshot())
+            assertEquals(area, finished.selection)
+            assertEquals(points, finished.outline)
+            assertNull(editor.navigate().finish(bounds, trace.snapshot()).selection)
         }
+    }
+
+    @Test
+    fun quickLoopWithSparsePointerEventsKeepsItsFreeformBoundary() {
+        val start = ImagePoint(10.0, 20.0)
+        val trace = ReaderWatermarkTrace(start, 1.0)
+        trace.append(ImagePoint(40.0, 23.0))
+        trace.append(ImagePoint(34.0, 48.0))
+        trace.append(ImagePoint(12.0, 50.0))
+        assertEquals(area, trace.enclosedBounds(start))
     }
 
     @Test
@@ -147,7 +145,7 @@ class ReaderWatermarkEditorTest {
     fun viewportNavigationDuringDecodePreservesTheSelectionRequest() {
         val pending = ReaderWatermarkEditor("image", area).requestPreview(101, 301)
         val token = requireNotNull(pending.pending)
-        val navigated = pending.begin(ImagePoint(20.0, 30.0)).navigate().completePreview(token).finish()
+        val navigated = pending.begin().navigate().completePreview(token).finish()
         assertEquals(area, navigated.selection)
         assertTrue(navigated.canApply(101, 301))
     }

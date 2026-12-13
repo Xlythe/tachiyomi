@@ -99,9 +99,7 @@ fun ReaderImageMaskDialog(
     contrastEdges: suspend (ByteArray) -> List<Float> = { raw ->
         withContext(Dispatchers.IO) { ReaderImageMask(raw).use { it.contrastEdges() } }
     },
-    watermarkPreviewRenderer: suspend (ByteArray, Rect) -> ByteArray = { raw, area ->
-        ReaderImageMask(raw).use { it.renderWatermark(area) }
-    },
+    watermarkPreviewRenderer: (suspend (ByteArray, Rect) -> ByteArray)? = null,
 ) {
     // Keep the modal window stable; its page-keyed content owns cancellation and preparation.
     ReaderImageMaskDialogContent(
@@ -123,7 +121,7 @@ private fun ReaderImageMaskDialogContent(
     onApplied: (String) -> Unit,
     onRuleChanged: (Boolean) -> Unit,
     contrastEdges: suspend (ByteArray) -> List<Float>,
-    watermarkPreviewRenderer: suspend (ByteArray, Rect) -> ByteArray,
+    watermarkPreviewRenderer: (suspend (ByteArray, Rect) -> ByteArray)?,
 ) {
     // Keep preparation and every state consumer in the dialog's composition. Publishing from
     // the parent composition can race a dialog's initial snapshot and leave its loading UI stale.
@@ -285,9 +283,8 @@ private fun ReaderImageMaskDialogContent(
                             watermarkPreviewMutex.withLock {
                                 ensureActive()
                                 val area = token.area.let { Rect(it.left, it.top, it.right, it.bottom) }
-                                val rendered = token.outline?.let { outline ->
-                                    ReaderImageMask(raw).use { it.renderWatermark(area, outline = outline) }
-                                } ?: watermarkPreviewRenderer(raw, area)
+                                val rendered = watermarkPreviewRenderer?.invoke(raw, area)
+                                    ?: ReaderImageMask(raw).use { it.renderWatermark(area, outline = token.outline) }
                                 ensureActive()
                                 val options = BitmapFactory.Options().apply {
                                     inSampleSize = 1
@@ -508,7 +505,7 @@ private fun ReaderImageMaskDialogContent(
                         }
                     }
                     Text(
-                        "Trace around the watermark to select it. Drag across its corners for an oval. " +
+                        "Draw a loop around the watermark to snap to its outline. " +
                             "Pinch to inspect. Preview may blur artwork.",
                         style = MaterialTheme.typography.bodySmall,
                     )
@@ -546,7 +543,7 @@ private fun ReaderImageMaskDialogContent(
                             }.semantics {
                                 contentDescription = if (watermarkMode) "Watermark selection" else "Crop selection"
                                 stateDescription = if (watermarkMode) {
-                                    editor.displayedSelection?.let {
+                                    editor.selection?.let {
                                         val shape = if (editor.outline == null) "Oval" else "Outline"
                                         "$shape ${it.left.roundToInt()}, ${it.top.roundToInt()} to " +
                                             "${it.right.roundToInt()}, ${it.bottom.roundToInt()} source pixels"
@@ -609,7 +606,7 @@ private fun ReaderImageMaskDialogContent(
                                     val trace = if (watermarkMode) {
                                         snapJob?.cancel()
                                         val start = sourcePoint(down.position)
-                                        updateEditor(editor.begin(start))
+                                        updateEditor(editor.begin())
                                         watermarkLight.start(start)
                                         ReaderWatermarkTrace(start, 2.dp.toPx() / transform().scale)
                                     } else {
@@ -635,7 +632,7 @@ private fun ReaderImageMaskDialogContent(
                                         do {
                                             val event = awaitPointerEvent()
                                             // Compose represents Android ACTION_CANCEL as consumed pointer-up changes.
-                                            // Another recognizer taking this gesture also cancels our uncommitted oval.
+                                            // Another recognizer taking this gesture also cancels our uncommitted trace.
                                             if (watermarkMode && event.changes.any { it.isConsumed }) {
                                                 watermarkLight.cancel()
                                                 updateEditor(editor.cancelGesture())
@@ -673,7 +670,6 @@ private fun ReaderImageMaskDialogContent(
                                                         if (!change.pressed) return@let
                                                         updateEditor(
                                                             editor.move(
-                                                                point,
                                                                 (change.position - down.position).getDistance() >
                                                                     viewConfiguration.touchSlop,
                                                             ),
@@ -727,7 +723,8 @@ private fun ReaderImageMaskDialogContent(
                             val drawnHeight = transform.drawnHeight.toFloat()
                             val x = transform.origin.x.toFloat()
                             val y = transform.origin.y.toFloat()
-                            val displayed = if (!showOriginal && editor.draft == null && editor.ready == guessedToken) {
+                            val drawing = editor.phase == ReaderWatermarkEditor.Phase.DRAWING
+                            val displayed = if (!showOriginal && !drawing && editor.ready == guessedToken) {
                                 guessedPreview ?: image
                             } else {
                                 image
@@ -750,7 +747,6 @@ private fun ReaderImageMaskDialogContent(
                                     transform,
                                     editor.selection,
                                     editor.outline,
-                                    editor.draft,
                                     watermarkPalette,
                                 )
                             }

@@ -77,7 +77,7 @@ class ReaderWatermarkDialogTest {
     private fun rectangle(): Rect {
         val match =
             requireNotNull(
-                Regex("(?:Oval|Outline) ([-0-9]+), ([-0-9]+) to ([-0-9]+), ([-0-9]+) source pixels")
+                Regex("Outline ([-0-9]+), ([-0-9]+) to ([-0-9]+), ([-0-9]+) source pixels")
                     .find(description()),
             )
         return match.groupValues.drop(1).map { it.toInt() }.let { Rect(it[0], it[1], it[2], it[3]) }
@@ -154,11 +154,18 @@ class ReaderWatermarkDialogTest {
         )
     }
     private fun draw(rect: Rect = area) {
-        val start = point(rect.left, rect.top)
-        val end = point(rect.right, rect.bottom)
+        val x = rect.centerX()
+        val y = rect.centerY()
+        val dx = rect.width() / 3
+        val dy = rect.height() / 3
+        val loop = listOf(
+            point(rect.right, y), point(x + dx, y - dy), point(x, rect.top), point(x - dx, y - dy),
+            point(rect.left, y), point(x - dx, y + dy), point(x, rect.bottom), point(x + dx, y + dy),
+        )
         mask().performTouchInput {
-            down(start)
-            moveTo(end, 200)
+            down(loop.first())
+            loop.drop(1).forEach { moveTo(it, 64) }
+            moveTo(loop.first(), 64)
             up()
         }
         compose.waitForIdle()
@@ -177,13 +184,13 @@ class ReaderWatermarkDialogTest {
         assertEquals(expected.right, actual.right)
         assertEquals(expected.bottom, actual.bottom)
     }
-    private fun assertOvalDrawnOnItsSourceBoundary() {
+    private fun assertOutlineDrawnOnItsSourceBoundary() {
         val expected = point((area.left + area.right) / 2, area.top)
         val pixels = mask().captureToImage().toPixelMap()
         val x = expected.x.roundToInt()
         val y = expected.y.roundToInt()
         assertTrue(
-            "Expected visible top of source-coordinate oval",
+            "Expected visible top of source-coordinate outline",
             (x - 5..x + 5).any { px ->
                 (y - 5..y + 5).any { py ->
                     px in 0 until pixels.width && py in 0 until pixels.height && pixels[px, py].let {
@@ -211,6 +218,21 @@ class ReaderWatermarkDialogTest {
         }
     }
 
+    @Test fun diagonalDragDoesNotCreateASelection() {
+        start()
+        zoom3()
+        val start = point(area.left, area.top)
+        val end = point(area.right, area.bottom)
+        mask().performTouchInput {
+            down(start)
+            moveTo(end, 200)
+            up()
+        }
+        compose.waitForIdle()
+        assertEquals("No watermark selected", description())
+        compose.onNodeWithText("Apply").assertIsNotEnabled()
+    }
+
     @Test fun freehandLoopSettlesOnTheEnclosedSourcePixels() {
         start()
         zoom3()
@@ -226,7 +248,7 @@ class ReaderWatermarkDialogTest {
         compose.waitForIdle()
         assertArea()
         assertTrue(description().startsWith("Outline"))
-        assertOvalDrawnOnItsSourceBoundary()
+        assertOutlineDrawnOnItsSourceBoundary()
         compose.onNodeWithText("Apply").assertIsNotEnabled()
         screenshot("reader-watermark-loop-settled.png")
     }
@@ -260,12 +282,12 @@ class ReaderWatermarkDialogTest {
         zoom3()
         draw()
         assertArea()
-        mask().performCustomAccessibilityActionWithLabel("Move oval right one pixel")
+        mask().performCustomAccessibilityActionWithLabel("Move outline right one pixel")
         assertArea(Rect(221, 1800, 381, 2000))
         compose.onNodeWithText("Undo selection").performScrollTo().performClick()
         assertArea()
         preview()
-        assertOvalDrawnOnItsSourceBoundary()
+        assertOutlineDrawnOnItsSourceBoundary()
         screenshot("watermark-editor-portrait.png")
         compose.onNodeWithText("Show original").performScrollTo().performClick()
         assertArea()
@@ -279,7 +301,7 @@ class ReaderWatermarkDialogTest {
             listOf(220, 1800, 380, 2000),
             rule.getJSONArray("watermark").let { a -> (0..3).map { a.getInt(it) } },
         )
-        assertEquals("ellipse-push-pull-v2", rule.getString("watermarkMethod"))
+        assertEquals("polygon-push-pull-v3", rule.getString("watermarkMethod"))
         assertArrayEquals(bytes, ReaderImageRules.original(hash).readBytes())
         compose.runOnIdle { selected.value = ReaderPage(1, stream = { bytes.inputStream() }) }
         awaitMask()
@@ -360,13 +382,13 @@ class ReaderWatermarkDialogTest {
         compose.onNodeWithText("Apply").assertIsNotEnabled()
     }
 
-    @Test fun orientationKeepsAUsableCanvasAndReprojectsTheSameSourceOval() {
+    @Test fun orientationKeepsAUsableCanvasAndReprojectsTheSameSourceOutline() {
         start()
         zoom3()
         draw()
         preview()
         assertArea()
-        assertOvalDrawnOnItsSourceBoundary()
+        assertOutlineDrawnOnItsSourceBoundary()
         instrumentation.runOnMainSync {
             compose.activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         }
@@ -381,7 +403,7 @@ class ReaderWatermarkDialogTest {
         val bounds = mask().fetchSemanticsNode().boundsInRoot
         assertTrue(bounds.width > 100 * compose.activity.resources.displayMetrics.density)
         assertTrue(bounds.height > 100 * compose.activity.resources.displayMetrics.density)
-        assertOvalDrawnOnItsSourceBoundary()
+        assertOutlineDrawnOnItsSourceBoundary()
         screenshot("watermark-editor-landscape.png")
         instrumentation.runOnMainSync {
             compose.activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
@@ -393,7 +415,7 @@ class ReaderWatermarkDialogTest {
         }
         compose.waitForIdle()
         assertArea()
-        assertOvalDrawnOnItsSourceBoundary()
+        assertOutlineDrawnOnItsSourceBoundary()
     }
 
     @Test fun previewAllocationFailureLeavesRetryAndCancelResponsive() {

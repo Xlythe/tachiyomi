@@ -120,7 +120,6 @@ internal fun DrawScope.drawWatermarkLight(
     transform: ReaderImageTransform,
     selected: ImageBounds?,
     outline: List<ImagePoint>?,
-    draft: ImageBounds?,
     palette: List<Color>,
 ) {
     fun project(p: ImagePoint) = transform.toViewport(p).let { Offset(it.x.toFloat(), it.y.toFloat()) }
@@ -139,7 +138,7 @@ internal fun DrawScope.drawWatermarkLight(
     val drawing = motion?.phase == ReaderWatermarkLight.Phase.DRAW
     val clear = motion?.takeIf { it.phase == ReaderWatermarkLight.Phase.CLEAR }
     val reveal = motion?.takeIf { it.phase == ReaderWatermarkLight.Phase.REVEAL && time < 1_320f }
-    val focused = if (drawing && draft != null) null else selected ?: clear?.previous
+    val focused = if (drawing) null else selected ?: clear?.previous
 
     focused?.let { bounds ->
         val oval = rect(bounds)
@@ -162,6 +161,7 @@ internal fun DrawScope.drawWatermarkLight(
             atan2((it.y - center.y) / ry.coerceAtLeast(1f), (it.x - center.x) / rx.coerceAtLeast(1f))
         } ?: 0f
         val direction = if (winding(trace, center) < 0) -1 else 1
+        // Older saved rules contain only bounds. New gestures always supply a contour.
         val settled = if (polygon.isEmpty()) {
             List(samples) { i ->
                 val angle = start + direction * i * (2 * PI / samples)
@@ -241,10 +241,6 @@ internal fun DrawScope.drawWatermarkLight(
     }
 
     if (drawing) {
-        draft?.let {
-            val oval = rect(it)
-            drawOval(Color.White.copy(alpha = 0.25f), oval.topLeft, oval.size, style = Stroke(1.dp.toPx()))
-        }
         val points = light.trace.map(::project)
         strokeOfLight(resample(points, minOf(points.size, 72)), palette, time * 0.0007f, 4f, 1f, 1f, blur, live = true)
         points.lastOrNull()?.let { tip ->

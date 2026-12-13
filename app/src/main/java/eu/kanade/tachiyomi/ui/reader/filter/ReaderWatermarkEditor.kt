@@ -46,7 +46,7 @@ internal data class ImageBounds(val left: Double, val top: Double, val right: Do
     }
 }
 
-/** A bounded source-coordinate trace. Open drags still select an oval by its opposite corners. */
+/** A bounded freehand trace in source-image coordinates. */
 internal class ReaderWatermarkTrace(start: ImagePoint, private val spacing: Double) {
     private val points = mutableListOf(start)
     private var bounds = ImageBounds.between(start, start)
@@ -70,7 +70,7 @@ internal class ReaderWatermarkTrace(start: ImagePoint, private val spacing: Doub
     fun enclosedBounds(end: ImagePoint): ImageBounds? {
         val width = bounds.right - bounds.left
         val height = bounds.bottom - bounds.top
-        if (points.size < 8 || width < spacing * 3 || height < spacing * 3 ||
+        if (points.size < 4 || width < spacing * 3 || height < spacing * 3 ||
             points.first().distanceTo(end) > hypot(width, height) * 0.25
         ) {
             return null
@@ -132,8 +132,6 @@ internal data class ReaderWatermarkEditor(
     val outline: List<ImagePoint>? = null,
     val revision: Long = 0,
     val phase: Phase = Phase.IDLE,
-    val anchor: ImagePoint? = null,
-    val draft: ImageBounds? = null,
     val previous: ImageBounds? = null,
     val previousOutline: List<ImagePoint>? = null,
     val canUndo: Boolean = false,
@@ -151,29 +149,23 @@ internal data class ReaderWatermarkEditor(
         val outline: List<ImagePoint>?,
     )
     val gesturing get() = phase != Phase.IDLE
-    val displayedSelection get() = draft ?: selection
 
-    fun begin(point: ImagePoint) = if (closed) this else copy(phase = Phase.PENDING, anchor = point, draft = null)
+    fun begin() = if (closed) this else copy(phase = Phase.PENDING)
 
-    fun move(point: ImagePoint, pastSlop: Boolean): ReaderWatermarkEditor = when {
-        closed || phase == Phase.NAVIGATING || phase == Phase.IDLE -> this
-        phase == Phase.PENDING && !pastSlop -> this
-        else -> copy(phase = Phase.DRAWING, draft = ImageBounds.between(requireNotNull(anchor), point))
-    }
+    fun move(pastSlop: Boolean) = if (phase == Phase.PENDING && pastSlop) copy(phase = Phase.DRAWING) else this
 
-    fun navigate() = if (closed) this else copy(phase = Phase.NAVIGATING, anchor = null, draft = null)
+    fun navigate() = if (closed) this else copy(phase = Phase.NAVIGATING)
 
     fun finish(enclosed: ImageBounds? = null, contour: List<ImagePoint>? = null): ReaderWatermarkEditor {
-        val next = enclosed ?: draft
-        val idle = copy(phase = Phase.IDLE, anchor = null, draft = null)
-        return if (phase == Phase.DRAWING && next != null && next.right > next.left && next.bottom > next.top) {
-            idle.select(next, contour)
+        val idle = cancelGesture()
+        return if (phase == Phase.DRAWING && enclosed != null && contour != null && contour.size >= 3) {
+            idle.select(enclosed, contour)
         } else {
             idle
         }
     }
 
-    fun cancelGesture() = copy(phase = Phase.IDLE, anchor = null, draft = null)
+    fun cancelGesture() = copy(phase = Phase.IDLE)
 
     fun select(area: ImageBounds?, contour: List<ImagePoint>? = null): ReaderWatermarkEditor {
         if (closed || (area == selection && contour == outline)) return this
