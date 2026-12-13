@@ -20,6 +20,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import logcat.LogPriority
@@ -113,7 +114,7 @@ class PagerPageHolder(
             combine(
                 page.statusFlow,
                 ReaderImageRules.revision,
-                ReaderImageRules.automaticRevision,
+                if (page.downloaded) flowOf(0L) else ReaderImageRules.automaticRevision,
                 ReaderChapterReviews.revision.forPageVisibility { page.chapterVisibilityRevision },
             ) { state, _, _, _ -> state }.collectLatest { state ->
                 when (state) {

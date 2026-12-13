@@ -111,7 +111,7 @@ class ReaderWatermarkDialogTest {
             }
         }
         awaitMask()
-        compose.onNodeWithText("Select watermark").performScrollTo().performClick()
+        compose.onNodeWithText("Watermark").performClick()
     }
     private fun awaitMask() {
         try {
@@ -377,7 +377,7 @@ class ReaderWatermarkDialogTest {
         assertTrue(applied.isEmpty())
         compose.runOnIdle { selected.value = ReaderPage(2, stream = { bytes.inputStream() }) }
         awaitMask()
-        compose.onNodeWithText("Select watermark").performScrollTo().performClick()
+        compose.onNodeWithText("Watermark").performClick()
         assertEquals("No watermark selected", description())
         compose.onNodeWithText("Apply").assertIsNotEnabled()
     }
@@ -459,7 +459,7 @@ class ReaderWatermarkDialogTest {
         draw()
         compose.onNodeWithTag("reader_watermark_preview").performScrollTo().performClick()
         compose.waitUntil(15_000) { started.isCompleted }
-        compose.onNodeWithText("Crop spam instead").performScrollTo().performClick()
+        compose.onNodeWithText("Crop spam").performClick()
         compose.onNodeWithText("Apply").performClick()
         compose.waitUntil(15_000) { applied.size == 1 }
         assertFalse("Whole hide must complete before blocked native preview work finishes", nativeFinished.isCompleted)
@@ -486,7 +486,7 @@ class ReaderWatermarkDialogTest {
         ownedHashes += ReaderImageRules.hash(second)
         compose.runOnIdle { selected.value = ReaderPage(8, stream = { second.inputStream() }) }
         awaitMask()
-        compose.onNodeWithText("Select watermark").performScrollTo().performClick()
+        compose.onNodeWithText("Watermark").performClick()
         assertEquals("No watermark selected", description())
         compose.onNodeWithText("Apply").assertIsNotEnabled()
         release.complete(Unit)

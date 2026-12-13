@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
+import org.json.JSONObject
 import java.io.File
 
 /** Separate from rule revisions: review choices never invalidate the image matcher corpus/cache. */
@@ -58,6 +59,44 @@ internal class ReaderChapterReview(
         private set
 
     @Volatile private var closed = false
+
+    /** Seed the whole chapter in one pass before publishing it to either viewer. */
+    fun prepare(layout: List<ReaderDownloadLayout.Page>, rulesRevision: Long): Boolean {
+        if (layout.size != pages.size || rulesRevision != ReaderImageRules.revision.value) return false
+        val restored = try {
+            layout.map { info ->
+                val choice = store.get(chapterKey, info.hash)
+                val label = label(choice, ReaderImageRules.find(info.hash))
+                Fact(ReaderChapterSizePolicy.Size(info.width, info.height), info.hash, label, choice)
+            }
+        } catch (_: Exception) {
+            return false
+        }
+        if (rulesRevision != ReaderImageRules.revision.value) return false
+        pages.forEachIndexed { index, page ->
+            val info = layout[index]
+            val fact = restored[index]
+            facts[page.index] = fact
+            page.displayDimensions = if (fact.choice == ReaderChapterReviewStore.Choice.KEEP) {
+                info.width to info.height
+            } else {
+                info.displayWidth to info.displayHeight
+            }
+            page.preparedRevision = rulesRevision
+            page.preparedCleanHash = info.hash.takeIf { info.clean }
+            page.applyRuleVisibility(info.hidden, rulesRevision)
+        }
+        recompute()
+        return true
+    }
+
+    private fun label(choice: ReaderChapterReviewStore.Choice?, saved: JSONObject?) = when {
+        choice == ReaderChapterReviewStore.Choice.KEEP -> ReaderChapterSizePolicy.Label.STORY
+        choice == ReaderChapterReviewStore.Choice.HIDE || saved?.optBoolean("hide") == true ->
+            ReaderChapterSizePolicy.Label.SPAM
+        saved != null -> ReaderChapterSizePolicy.Label.STORY
+        else -> ReaderChapterSizePolicy.Label.UNKNOWN
+    }
 
     fun start() {
         scope.launch {
@@ -160,14 +199,7 @@ internal class ReaderChapterReview(
             return true
         }
         error = null
-        val saved = ReaderImageRules.find(hash)
-        val label = when {
-            choice == ReaderChapterReviewStore.Choice.KEEP -> ReaderChapterSizePolicy.Label.STORY
-            choice == ReaderChapterReviewStore.Choice.HIDE || saved?.optBoolean("hide") == true ->
-                ReaderChapterSizePolicy.Label.SPAM
-            saved != null -> ReaderChapterSizePolicy.Label.STORY
-            else -> ReaderChapterSizePolicy.Label.UNKNOWN
-        }
+        val label = label(choice, ReaderImageRules.find(hash))
         synchronized(this) {
             if (closed || page.originalStream !== source) return false
             val value = Fact(size, hash, label, choice)
@@ -193,14 +225,7 @@ internal class ReaderChapterReview(
         synchronized(this) {
             if (closed) return
             for ((index, fact) in facts.toMap()) if (fact.hash == hash) {
-                val saved = ReaderImageRules.find(hash)
-                val label = when {
-                    choice == ReaderChapterReviewStore.Choice.KEEP -> ReaderChapterSizePolicy.Label.STORY
-                    choice == ReaderChapterReviewStore.Choice.HIDE || saved?.optBoolean("hide") == true ->
-                        ReaderChapterSizePolicy.Label.SPAM
-                    saved != null -> ReaderChapterSizePolicy.Label.STORY
-                    else -> ReaderChapterSizePolicy.Label.UNKNOWN
-                }
+                val label = label(choice, ReaderImageRules.find(hash))
                 facts[index] = fact.copy(choice = choice, label = label)
             }
             error = null

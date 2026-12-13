@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.ui.reader.loader
 
 import android.os.Build
 import eu.kanade.tachiyomi.source.model.Page
+import eu.kanade.tachiyomi.ui.reader.filter.ReaderDownloadLayout
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import eu.kanade.tachiyomi.util.lang.compareToCaseInsensitiveNaturalOrder
 import tachiyomi.core.util.system.ImageUtil
@@ -12,7 +13,10 @@ import java.util.zip.ZipFile
 /**
  * Loader used to load a chapter from a .zip or .cbz file.
  */
-internal class ZipPageLoader(file: File) : PageLoader() {
+internal class ZipPageLoader(
+    file: File,
+    private val onEntry: ((String) -> Unit)? = null,
+) : PageLoader() {
 
     private val zip = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
         ZipFile(file, StandardCharsets.ISO_8859_1)
@@ -27,6 +31,7 @@ internal class ZipPageLoader(file: File) : PageLoader() {
             .filter { !it.isDirectory && ImageUtil.isImage(it.name) { zip.getInputStream(it) } }
             .sortedWith { f1, f2 -> f1.name.compareToCaseInsensitiveNaturalOrder(f2.name) }
             .mapIndexed { i, entry ->
+                onEntry?.invoke(ReaderDownloadLayout.archiveKey(entry))
                 ReaderPage(i).apply {
                     stream = { zip.getInputStream(entry) }
                     status = Page.State.READY

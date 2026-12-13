@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.util.AtomicFile
 import com.hippo.unifile.UniFile
+import eu.kanade.tachiyomi.data.download.downloadEntries
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -14,12 +15,15 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
+import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.zip.ZipFile
 
@@ -30,6 +34,42 @@ internal object ReaderDownloadPrechecks {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val schedule = ReaderDownloadSchedule()
     private var worker: Job? = null
+    private val downloadLock = Mutex()
+
+    fun layout(uri: String, version: String) = ReaderDownloadLayout(
+        File(context.cacheDir, "reader-download-layouts"), uri, version,
+    )
+
+    fun requestMissingLayout(uri: Uri, directory: Boolean) {
+        scope.launch {
+            val version = ReaderImageRules.precheckVersion()
+            synchronized(gate) {
+                val existing = schedule.snapshot().firstOrNull { it.uri == uri.toString() }
+                if (existing == null || existing.checkedVersion == version) enqueue(uri, directory)
+            }
+        }
+    }
+
+    /** Finish the bounded page checks on the download worker before advertising the chapter. */
+    suspend fun prepareDownload(uri: Uri, directory: Boolean) {
+        val item = ReaderDownloadSchedule.Entry(uri.toString(), directory, UUID.randomUUID().toString())
+        var prepared = false
+        try {
+            downloadLock.withLock {
+                item.rulesVersion = ReaderImageRules.precheckVersion()
+                prepared = process(item, fresh = true)
+                if (prepared) {
+                    synchronized(gate) {
+                        schedule.committed(item.uri, item.directory, item.generation, item.rulesVersion)
+                        persistLocked()
+                        startLocked()
+                    }
+                }
+            }
+        } finally {
+            if (!prepared) enqueue(uri, directory)
+        }
+    }
     private lateinit var context: Context
     private lateinit var index: AtomicFile
     private var indexHealthy = true
@@ -213,56 +253,64 @@ internal object ReaderDownloadPrechecks {
         if (schedule.advance(item, next) && next % 16 == 0) persistLocked()
     }
 
-    private suspend fun process(item: ReaderDownloadSchedule.Entry): Boolean {
+    private suspend fun process(item: ReaderDownloadSchedule.Entry, fresh: Boolean = false): Boolean {
         val version = item.rulesVersion
-        val cursor = item.cursor
         val root = UniFile.fromUri(context, Uri.parse(item.uri)) ?: return false
-        var incomplete = false
+        val layout = layout(item.uri, version)
+        val previous = if (fresh) emptyMap() else layout.read()
+        val pages = linkedMapOf<String, ReaderDownloadLayout.Page>()
+        fun current() = (fresh || stillQueued(item)) && ReaderImageRules.precheckVersion() == version
+
+        suspend fun checkPage(index: Int, key: String?, open: () -> InputStream): Boolean {
+            if (!current()) return false
+            val cached = key?.let(previous::get)
+            val page = cached ?: run {
+                val bytes = open().use { boundedBytes(it) } ?: return false
+                ReaderImageRules.prepareLayout(bytes, fresh) ?: return false
+            }
+            if (!current()) return false
+            if (key != null) pages[key] = page
+            if (!fresh && index >= item.cursor) {
+                if (pages.isNotEmpty() && pages.size % 16 == 0 && cached == null) layout.write(pages)
+                advance(item, index + 1)
+            }
+            return true
+        }
+
+        val incomplete: Boolean
         if (item.directory) {
-            val listed = root.listFiles() ?: return false
-            incomplete = listed.any { it.name.orEmpty().endsWith(".tmp", true) }
-            val files = listed.filter { !it.isDirectory && eligible(it.name.orEmpty()) }.sortedBy { it.name }
-            if (files.isEmpty() || files.size > 10000 || cursor > files.size) return false
-            for (i in cursor until files.size) {
-                if (!stillQueued(item) || ReaderImageRules.precheckVersion() != version) return false
-                val bytes = files[i].openInputStream().use { boundedBytes(it) }
-                if (bytes == null || !ReaderImageRules.precheckDownloaded(bytes)) return false
-                // Oversized/empty inputs remain unknown and retry; never certify the chapter as checked.
-                if (ReaderImageRules.precheckVersion() != version) return false
-                advance(item, i + 1)
+            val listed = root.downloadEntries(context, includeFileTypes = true) ?: return false
+            incomplete = listed.any { it.name.endsWith(".tmp", true) }
+            val files = listed.filter { !it.isDirectory && eligible(it.name) }.sortedBy { it.name }
+            if (files.isEmpty() || files.size > 10000) return false
+            for ((index, file) in files.withIndex()) {
+                val key = ReaderDownloadLayout.directoryKey(file.name, file.length, file.modified)
+                val checked = checkPage(index, key) {
+                    requireNotNull(context.contentResolver.openInputStream(file.uri))
+                }
+                if (!checked) return false
             }
         } else {
-            // Seek through a read-only descriptor: resuming never reinflates prior entries or extracts paths.
             val descriptor = context.contentResolver.openFileDescriptor(Uri.parse(item.uri), "r") ?: return false
             descriptor.use { fd ->
-                ZipFile(File("/proc/self/fd/${fd.fd}")).use { zip ->
+                ZipFile(File("/proc/self/fd/${fd.fd}"), StandardCharsets.ISO_8859_1).use { zip ->
                     val entries = zip.entries().asSequence().take(10001).toList()
-                    if (entries.size > 10000 || cursor > entries.size ||
-                        entries.none { !it.isDirectory && eligible(it.name) }
-                    ) {
-                        return false
-                    }
+                    if (entries.size > 10000 || entries.none { !it.isDirectory && eligible(it.name) }) return false
                     incomplete = entries.any { it.name.endsWith(".tmp", true) }
-                    for (i in cursor until entries.size) {
-                        if (!stillQueued(item) || ReaderImageRules.precheckVersion() != version) return false
-                        val entry = entries[i]
-                        if (!entry.isDirectory && eligible(entry.name)) {
-                            if (entry.size !in 1..16L * 1024 * 1024) return false
-                            val bytes = zip.getInputStream(entry).use { boundedBytes(it) }
-                            if (bytes == null || !ReaderImageRules.precheckDownloaded(bytes)) return false
+                    for ((index, entry) in entries.withIndex()) {
+                        if (entry.isDirectory || !eligible(entry.name)) continue
+                        if (entry.size !in 1..16L * 1024 * 1024) return false
+                        if (!checkPage(index, ReaderDownloadLayout.archiveKey(entry)) { zip.getInputStream(entry) }) {
+                            return false
                         }
-                        if (ReaderImageRules.precheckVersion() != version) return false
-                        advance(item, i + 1)
                     }
                 }
             }
         }
-        if (incomplete) {
-            // Check finalized siblings but never certify a partial chapter; retry from the first entry.
-            advance(item, 0)
-            return false
-        }
-        return ReaderImageRules.precheckVersion() == version
+        if (!current()) return false
+        if (pages.isNotEmpty()) layout.write(pages)
+        if (incomplete && !fresh) advance(item, 0)
+        return !incomplete
     }
 
     private fun eligible(name: String): Boolean = !name.endsWith(".tmp", true) &&

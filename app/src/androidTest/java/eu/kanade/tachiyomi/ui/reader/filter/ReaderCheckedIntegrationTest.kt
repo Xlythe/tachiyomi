@@ -110,6 +110,61 @@ class ReaderCheckedIntegrationTest {
         }
     }
 
+    @Test fun downloadedLayoutIsReadyBeforeOpeningAnyPage() = runBlocking {
+        val original = fixture(21)
+        saveWhole(original)
+        val hidden = variant(original, "inferred")
+        val cropped = fixture(22)
+        ReaderImageRules.save(cropped, 0, 60, JSONObject())
+        ownedRules += ReaderImageRules.hash(cropped)
+        val folder = root()
+        File(folder, "001.png").writeBytes(hidden)
+        File(folder, "002.png").writeBytes(cropped)
+        val archive = File(root(), "ready.cbz")
+        ZipOutputStream(archive.outputStream()).use { zip ->
+            for (name in listOf("002.png", "001.png")) {
+                zip.putNextEntry(ZipEntry(name))
+                zip.write(File(folder, name).readBytes())
+                zip.closeEntry()
+            }
+        }
+        for (file in listOf(folder, archive)) {
+            val uri = Uri.fromFile(file)
+            ReaderDownloadPrechecks.prepareDownload(uri, file.isDirectory)
+            val layout = ReaderDownloadPrechecks.layout(uri.toString(), ReaderImageRules.precheckVersion()).read()
+            assertEquals(2, layout.size)
+            val ordered = listOf(hidden, cropped).map { bytes ->
+                layout.values.single { it.hash == ReaderImageRules.hash(bytes) }
+            }
+            val pages = List(2) { index -> ReaderPage(index, stream = { error("Unexpected image read") }) }
+            val store = ReaderChapterReviewStore(File(folder, "choices"))
+            val review = ReaderChapterReview(pages, "test", store)
+            try {
+                assertTrue(review.prepare(ordered, ReaderImageRules.revision.value))
+                assertTrue(pages.first().isHidden)
+                assertFalse(pages.last().isHidden)
+                assertEquals(120 to 300, pages.last().displayDimensions)
+                store.set("test", ordered.first().hash, ReaderChapterReviewStore.Choice.KEEP)
+                assertTrue(review.prepare(ordered, ReaderImageRules.revision.value))
+                assertFalse(pages.first().isHidden)
+                store.set("test", ordered.first().hash, null)
+            } finally {
+                review.close()
+            }
+        }
+    }
+
+    @Test fun coldDownloadResolvesInferredSpamBeforeReturningItsFirstStream() {
+        val original = fixture(23)
+        saveWhole(original)
+        val bytes = variant(original, "uncached")
+        val page = ReaderPage(0, stream = { bytes.inputStream() }).apply { downloaded = true }
+        page.stream!!.invoke().use { stream ->
+            assertTrue(page.isHidden)
+            assertEquals(1, BitmapFactory.decodeStream(stream)!!.height)
+        }
+    }
+
     @Test fun completedDirectoriesAndCbzPersistBeforeRenderingAndIgnorePartialFiles() = runBlocking {
         val original = fixture(17)
         saveWhole(original)

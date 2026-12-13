@@ -4,7 +4,6 @@ import android.content.Context
 import com.hippo.unifile.UniFile
 import eu.kanade.tachiyomi.data.download.model.Download
 import eu.kanade.tachiyomi.source.Source
-import eu.kanade.tachiyomi.source.model.Page
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asFlow
 import kotlinx.coroutines.flow.drop
@@ -156,7 +155,7 @@ class DownloadManager(
      * @param chapterDir the folder already resolved by the reader.
      * @return the list of pages from the chapter.
      */
-    internal fun buildPageList(chapterDir: UniFile): List<Page> {
+    internal fun buildPageList(chapterDir: UniFile): List<DownloadDirectoryEntry> {
         val files = chapterDir.downloadEntries(context, includeFileTypes = true).orEmpty()
             .filter { "image" in it.mimeType.orEmpty() }
 
@@ -165,9 +164,6 @@ class DownloadManager(
         }
 
         return files.sortedBy { it.name }
-            .mapIndexed { i, file ->
-                Page(i, uri = file.uri).apply { status = Page.State.READY }
-            }
     }
 
     /**

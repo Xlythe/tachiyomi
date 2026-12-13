@@ -13,7 +13,10 @@ internal class ReaderChapterReviewStore(private val file: File, private val limi
     enum class Choice { KEEP, HIDE }
     private var loaded: MutableMap<String, Choice>? = null
 
-    @Synchronized fun get(chapter: String, hash: String): Choice? = entries()[key(chapter, hash)]
+    @Synchronized fun get(chapter: String, hash: String): Choice? {
+        val choices = entries()
+        return if (choices.isEmpty()) null else choices[key(chapter, hash)]
+    }
 
     @Synchronized fun set(chapter: String, hash: String, choice: Choice?) {
         val key = key(chapter, hash)
@@ -75,6 +78,6 @@ internal class ReaderChapterReviewStore(private val file: File, private val limi
     private fun key(chapter: String, hash: String): String {
         require(hash.matches(Regex("[0-9a-f]{64}")))
         return MessageDigest.getInstance("SHA-256").digest((chapter + ":" + hash).toByteArray())
-            .joinToString("") { "%02x".format(it.toInt() and 255) }
+            .toHexString()
     }
 }

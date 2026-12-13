@@ -26,6 +26,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -179,7 +180,7 @@ class WebtoonPageHolder(
             combine(
                 page.statusFlow,
                 ReaderImageRules.revision,
-                ReaderImageRules.automaticRevision,
+                if (page.downloaded) flowOf(0L) else ReaderImageRules.automaticRevision,
                 ReaderChapterReviews.revision.forPageVisibility { page.chapterVisibilityRevision },
             ) { state, _, _, _ -> state }.collectLatest { state ->
                 when (state) {
@@ -251,7 +252,7 @@ class WebtoonPageHolder(
         val streamFn = page.stream ?: return setError()
 
         try {
-            if (page.displayDimensions == null) {
+            if (!page.downloaded && page.displayDimensions == null) {
                 val bounds = withIOContext {
                     runCatching {
                         page.originalStream?.invoke()?.use { raw ->

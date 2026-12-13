@@ -236,13 +236,14 @@ internal fun DrawScope.drawWatermarkLight(
             core = mix(4f, 1.75f, smooth(arrival / 900f)),
             glow = glow,
             alpha = fade,
+            trail = if (closedTrace.isEmpty()) 0f else 1f - smooth(opening),
             blur = blur,
         )
     }
 
     if (drawing) {
         val points = light.trace.map(::project)
-        strokeOfLight(resample(points, minOf(points.size, 72)), palette, time * 0.0007f, 4f, 1f, 1f, blur, live = true)
+        strokeOfLight(resample(points, minOf(points.size, 72)), palette, time * 0.0007f, 4f, 1f, 1f, blur, trail = 1f)
         points.lastOrNull()?.let { tip ->
             val radius = 12.8.dp.toPx()
             drawCircle(
@@ -265,7 +266,7 @@ internal fun DrawScope.drawWatermarkLight(
             1f,
             1f - smooth(time / 220f),
             blur,
-            live = true,
+            trail = 1f,
         )
     }
 }
@@ -278,40 +279,44 @@ private fun DrawScope.strokeOfLight(
     glow: Float,
     alpha: Float,
     blur: WatermarkGlow?,
-    live: Boolean = false,
+    trail: Float = 0f,
 ) {
     if (points.size < 2 || alpha <= 0f) return
     val arc = FloatArray(points.size)
     for (i in 1 until points.size) arc[i] = arc[i - 1] + (points[i] - points[i - 1]).getDistance()
-    val cycle = if (live) 280.dp.toPx() else arc.last().coerceAtLeast(1f)
+    val cycle = if (trail > 0f) 280.dp.toPx() else arc.last().coerceAtLeast(1f)
     val piece = Path()
     fun DrawScope.drawPieces(width: Float, opacity: Float, isCore: Boolean, additive: Boolean) {
         val step = if (isCore) 2 else 6
         for (start in 0 until points.lastIndex step step) {
             val end = minOf(points.lastIndex, start + step)
-            val i = (start + end + 1) / 2
+            val i = (start + end) / 2 + 1
             val phase = (arc[i] / cycle - flow).mod(1f) * palette.size
             val color = lerp(
                 palette[phase.toInt() % palette.size],
                 palette[(phase.toInt() + 1) % palette.size],
                 smooth(phase - phase.toInt()),
             )
-            val behind = (arc.last() - arc[i]) / density
-            val taper = if (live) 0.42f + 0.58f * exp(-behind / 220f) else 1f
-            val heat = if (live) exp(-behind / 30f) else 0f
+            // SelectionView's 18 dp onset and fading tail, in screen space even when zoomed.
+            val along = (arc[(start + end) / 2] + arc[i]) * 0.5f / density
+            val behind = arc.last() / density - along
+            val onset = 0.15f + 0.85f * smooth(along / 18f)
+            val taper = mix(1f, onset * (0.42f + 0.58f * exp(-behind / 220f)), trail)
+            val light = if (isCore) 1f else mix(1f, 0.5f + 0.5f * exp(-behind / 320f), trail)
+            val heat = trail * exp(-behind / 30f)
             val pigment = if (isCore) lerp(color, Color.White, 0.65f + heat * 0.35f) else color
             piece.rewind()
             piece.moveTo(points[start].x, points[start].y)
             for (point in start + 1..end) piece.lineTo(points[point].x, points[point].y)
             drawPath(
                 piece,
-                pigment.copy(alpha = opacity * alpha),
-                style = Stroke(width * density * taper, cap = StrokeCap.Round),
+                pigment.copy(alpha = opacity * alpha * light),
+                style = Stroke((width * density * taper).coerceAtLeast(0.5f), cap = StrokeCap.Round),
                 blendMode = if (additive) BlendMode.Plus else BlendMode.SrcOver,
             )
         }
     }
-    val glowWidth = if (live) 10f else 6f
+    val glowWidth = mix(6f, 10f, ((core - 1.75f) / 2.25f).coerceIn(0f, 1f))
     if (Build.VERSION.SDK_INT >= 31 && blur != null) {
         val pad = 60.dp.toPx()
         val bounds = Rect(
@@ -330,7 +335,7 @@ private fun DrawScope.strokeOfLight(
         drawPieces(16f, 0.08f * glow, isCore = false, additive = true)
         drawPieces(8f, 0.20f * glow, isCore = false, additive = true)
     }
-    drawPieces(core, 1f, isCore = true, additive = true)
+    drawPieces(core, 1f, isCore = true, additive = false)
 }
 
 /** The paired tight glow and wide bloom from CameraView's LightLine. */

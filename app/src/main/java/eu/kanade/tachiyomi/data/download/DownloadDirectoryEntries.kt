@@ -12,6 +12,8 @@ internal data class DownloadDirectoryEntry(
     val isDirectory: Boolean,
     val isFile: Boolean,
     val mimeType: String?,
+    val length: Long = 0,
+    val modified: Long = 0,
 )
 
 /** Fetch names and file types together. UniFile otherwise queries each SAF entry for its type. */
@@ -25,7 +27,12 @@ internal fun UniFile.downloadEntries(
             val documentId = DocumentsContract.getDocumentId(folder)
             val children = DocumentsContract.buildChildDocumentsUriUsingTree(folder, documentId)
             val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE)
-            val rows = context.contentResolver.query(children, columns, null, null, null) ?: return null
+            val projection = if (includeFileTypes) {
+                columns + arrayOf(Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED)
+            } else {
+                columns
+            }
+            val rows = context.contentResolver.query(children, projection, null, null, null) ?: return null
             val entries = rows.use { cursor ->
                 val loading = cursor.extras.getBoolean(DocumentsContract.EXTRA_LOADING)
                 if (loading) return null
@@ -33,6 +40,8 @@ internal fun UniFile.downloadEntries(
                 val id = cursor.getColumnIndexOrThrow(Document.COLUMN_DOCUMENT_ID)
                 val name = cursor.getColumnIndexOrThrow(Document.COLUMN_DISPLAY_NAME)
                 val type = cursor.getColumnIndexOrThrow(Document.COLUMN_MIME_TYPE)
+                val sizeIndex = cursor.getColumnIndex(Document.COLUMN_SIZE)
+                val modifiedIndex = cursor.getColumnIndex(Document.COLUMN_LAST_MODIFIED)
                 buildList<DownloadDirectoryEntry> {
                     while (cursor.moveToNext()) {
                         val childId = cursor.getString(id) ?: continue
@@ -40,7 +49,9 @@ internal fun UniFile.downloadEntries(
                         val mime = cursor.getString(type) ?: continue
                         val child = DocumentsContract.buildDocumentUriUsingTree(folder, childId)
                         val directory = mime == Document.MIME_TYPE_DIR
-                        add(DownloadDirectoryEntry(displayName, child, directory, !directory, mime))
+                        val length = if (sizeIndex >= 0) cursor.getLong(sizeIndex) else 0L
+                        val modified = if (modifiedIndex >= 0) cursor.getLong(modifiedIndex) else 0L
+                        add(DownloadDirectoryEntry(displayName, child, directory, !directory, mime, length, modified))
                     }
                 }
             }
@@ -62,6 +73,8 @@ internal fun UniFile.downloadEntries(
             directory,
             !directory && file.isFile,
             if (includeFileTypes) file.type else null,
+            if (includeFileTypes) file.length() else 0L,
+            if (includeFileTypes) file.lastModified() else 0L,
         )
     }
 }

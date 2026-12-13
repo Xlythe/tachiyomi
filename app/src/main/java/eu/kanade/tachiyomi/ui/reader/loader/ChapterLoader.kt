@@ -62,13 +62,16 @@ class ChapterLoader(
                 }
 
                 chapter.review?.close()
-                chapter.review = ReaderChapterReview(
+                val review = ReaderChapterReview(
                     pages,
                     "${chapter.chapter.manga_id}:${chapter.chapter.id ?: chapter.chapter.url}",
                     ReaderChapterReviews.store(context.applicationContext),
                 )
+                chapter.review = review
+                val prepared = loader is DownloadPageLoader &&
+                    loader.prepared?.let { review.prepare(it, loader.preparedRevision) } == true
                 chapter.state = ReaderChapter.State.Loaded(pages)
-                chapter.review?.start()
+                if (!prepared) review.start()
             } catch (e: Throwable) {
                 chapter.state = ReaderChapter.State.Error(e)
                 throw e

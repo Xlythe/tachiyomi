@@ -18,11 +18,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -144,6 +147,7 @@ private fun ReaderImageMaskDialogContent(
             var error by remember { mutableStateOf<String?>(null) }
             var notice by remember { mutableStateOf<String?>(null) }
             var watermarkMode by remember(page) { mutableStateOf(false) }
+            var missedLoop by remember(page) { mutableStateOf(false) }
             var editor by remember(page) { mutableStateOf(ReaderWatermarkEditor("")) }
             val watermarkLight = remember { ReaderWatermarkLight() }
             val watermarkMotion = watermarkLight.motion
@@ -460,30 +464,54 @@ private fun ReaderImageMaskDialogContent(
                         Text(stringResource(MR.strings.reader_mask_apply))
                     }
                 }
-                Text(
-                    if (watermarkMode) "Watermark preview" else stringResource(MR.strings.reader_hide_image),
-                    style = MaterialTheme.typography.titleLarge,
-                )
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    SingleChoiceSegmentedButtonRow(Modifier.widthIn(max = 400.dp).fillMaxWidth()) {
+                        listOf("Crop spam", "Watermark").forEachIndexed { index, label ->
+                            val watermark = index == 1
+                            SegmentedButton(
+                                selected = watermarkMode == watermark,
+                                onClick = {
+                                    if (watermarkMode != watermark) {
+                                        stopPreview()
+                                        snapJob?.cancel()
+                                        updateEditor(editor.cancelGesture())
+                                        watermarkLight.reset()
+                                        missedLoop = false
+                                        watermarkMode = watermark
+                                    }
+                                },
+                                shape = SegmentedButtonDefaults.itemShape(index, 2),
+                                enabled = !busy,
+                            ) { Text(label) }
+                        }
+                    }
+                }
             }
             val controls: @Composable () -> Unit = {
                 if (!watermarkMode) Text(stringResource(MR.strings.reader_mask_instructions))
-                TextButton(onClick = {
-                    stopPreview()
-                    snapJob?.cancel()
-                    updateEditor(editor.cancelGesture())
-                    watermarkLight.reset()
-                    watermarkMode = !watermarkMode
-                }, enabled = !busy) {
-                    Text(if (watermarkMode) "Crop spam instead" else "Select watermark")
-                }
                 if (watermarkMode) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(
-                            onClick = { requestPreview() },
-                            modifier = Modifier.testTag("reader_watermark_preview"),
-                            enabled = !busy && !editor.gesturing && editor.pending == null && watermarkArea() != null,
-                        ) {
-                            Text("Preview guess")
+                    Text(
+                        if (missedLoop) "Try closing the loop around the mark." else "Circle the watermark. Pinch to zoom.",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (editor.pending != null) {
+                            CircularProgressIndicator(Modifier.size(24.dp))
+                            TextButton(onClick = { stopPreview() }) { Text("Stop preview") }
+                        } else if (editor.ready == guessedToken && guessedPreview != null) {
+                            TextButton(onClick = { showOriginal = !showOriginal }) {
+                                Text(if (showOriginal) "Show estimate" else "Show original")
+                            }
+                        } else {
+                            TextButton(
+                                onClick = { requestPreview() },
+                                modifier = Modifier.testTag("reader_watermark_preview"),
+                                enabled = !busy && !editor.gesturing && watermarkArea() != null,
+                            ) { Text("Preview") }
                         }
                         TextButton(
                             onClick = {
@@ -493,22 +521,6 @@ private fun ReaderImageMaskDialogContent(
                             enabled = !busy && !editor.gesturing && editor.canUndo,
                         ) { Text("Undo selection") }
                     }
-                    Row(Modifier.height(48.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (editor.pending != null) {
-                            TextButton(onClick = { stopPreview() }) { Text("Stop preview") }
-                            CircularProgressIndicator(Modifier.size(24.dp))
-                        }
-                        if (editor.ready == guessedToken && guessedPreview != null) {
-                            TextButton(onClick = { showOriginal = !showOriginal }) {
-                                Text(if (showOriginal) "Show estimate" else "Show original")
-                            }
-                        }
-                    }
-                    Text(
-                        "Draw a loop around the watermark to snap to its outline. " +
-                            "Pinch to inspect. Preview may blur artwork.",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
                     if (editor.selection != null && watermarkArea() == null) {
                         Text(
                             "Adjust the selection: it must cover at least 2 by 2 source pixels, " +
@@ -608,7 +620,7 @@ private fun ReaderImageMaskDialogContent(
                                         val start = sourcePoint(down.position)
                                         updateEditor(editor.begin())
                                         watermarkLight.start(start)
-                                        ReaderWatermarkTrace(start, 2.dp.toPx() / transform().scale)
+                                        ReaderWatermarkTrace(start, 1.dp.toPx() / transform().scale)
                                     } else {
                                         null
                                     }
@@ -667,11 +679,9 @@ private fun ReaderImageMaskDialogContent(
                                                         val point = sourcePoint(end)
                                                         trace?.append(point)
                                                         trace?.let { watermarkLight.track(it.snapshot()) }
-                                                        if (!change.pressed) return@let
                                                         updateEditor(
                                                             editor.move(
-                                                                (change.position - down.position).getDistance() >
-                                                                    viewConfiguration.touchSlop,
+                                                                (end - down.position).getDistance() > 3.dp.toPx(),
                                                             ),
                                                         )
                                                     }
@@ -702,6 +712,8 @@ private fun ReaderImageMaskDialogContent(
                                             } else {
                                                 null
                                             }
+                                            missedLoop = editor.phase == ReaderWatermarkEditor.Phase.DRAWING &&
+                                                enclosed == null
                                             val outline = if (enclosed != null) trace?.snapshot() else null
                                             updateEditor(editor.finish(enclosed, outline), outline.orEmpty())
                                             outline?.let(::snapOutline)

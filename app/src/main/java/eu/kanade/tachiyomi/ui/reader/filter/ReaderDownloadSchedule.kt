@@ -24,9 +24,11 @@ internal class ReaderDownloadSchedule(private val limit: Int = 128) {
     }
 
     /** A final download commit replaces its old content generation, even at the same URI. */
-    fun committed(uri: String, directory: Boolean, generation: String) {
+    fun committed(uri: String, directory: Boolean, generation: String, checkedVersion: String = "") {
         entries.remove(uri)
-        entries[uri] = Entry(uri, directory, generation)
+        entries[uri] = Entry(
+            uri, directory, generation, rulesVersion = checkedVersion, checkedVersion = checkedVersion,
+        )
         while (entries.size > limit) entries.remove(entries.keys.first { it != protectedUri })
     }
 

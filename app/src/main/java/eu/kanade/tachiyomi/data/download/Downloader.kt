@@ -386,10 +386,19 @@ class Downloader(
         val mangaDir = provider.getMangaDir(download.manga.title, download.source)
         val chapterDirname = provider.getChapterDirName(download.chapter.name, download.chapter.scanlator)
 
+        suspend fun prepareCompletedChapter(file: UniFile) {
+            try {
+                ReaderDownloadPrechecks.prepareDownload(file.uri, file.isDirectory)
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                logcat(LogPriority.WARN, error) { "Download filtering will retry in the background" }
+            }
+        }
+
         // A stopped download may have reached its final location before it was indexed.
-        if (mangaDir.findFile("$chapterDirname.cbz", true) != null ||
-            mangaDir.findFile(chapterDirname, true) != null
-        ) {
+        val existing = mangaDir.findFile("$chapterDirname.cbz", true) ?: mangaDir.findFile(chapterDirname, true)
+        if (existing != null) {
+            prepareCompletedChapter(existing)
             cache.addChapter(chapterDirname, mangaDir, download.manga)
             download.status = Download.State.DOWNLOADED
             mangaDir.findFile(chapterDirname + TMP_DIR_SUFFIX, true)?.delete()
@@ -475,16 +484,11 @@ class Downloader(
             } else {
                 tmpDir.renameTo(chapterDirname)
             }
+            val committed = mangaDir.findFile(if (savedAsArchive) "$chapterDirname.cbz" else chapterDirname)
+            if (committed != null) prepareCompletedChapter(committed)
             cache.addChapter(chapterDirname, mangaDir, download.manga)
-
             DiskUtil.createNoMediaFile(tmpDir, context)
-
             download.status = Download.State.DOWNLOADED
-            // Never classify a .tmp/partial page or block completion on native matching.
-            runCatching {
-                val committed = mangaDir.findFile(if (savedAsArchive) "$chapterDirname.cbz" else chapterDirname)
-                if (committed != null) ReaderDownloadPrechecks.enqueue(committed.uri, committed.isDirectory)
-            }
         } catch (error: Throwable) {
             if (error is CancellationException) throw error
             // If the page list threw, it will resume here

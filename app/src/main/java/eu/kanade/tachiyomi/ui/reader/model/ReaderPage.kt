@@ -22,6 +22,10 @@ open class ReaderPage(
     /** Geometry for a placeholder while the image is still downloading. */
     internal val downloadDimensions = MutableStateFlow<Pair<Int, Int>?>(null)
 
+    internal var downloaded = false
+    internal var preparedCleanHash: String? = null
+    internal var preparedRevision = -1L
+
     var stream: (() -> InputStream)?
         get() = originalPage.originalStream?.let { original ->
             {
@@ -36,6 +40,10 @@ open class ReaderPage(
                         }
                     },
                     original = original,
+                    downloaded = originalPage.downloaded,
+                    preparedCleanHash = originalPage.preparedCleanHash?.takeIf {
+                        originalPage.preparedRevision == ReaderImageRules.revision.value
+                    },
                     onOriginal = { bytes, hash ->
                         val target = originalPage
                         if (target.originalStream !== original) return@openForDisplayWithReview bytes.inputStream()
@@ -54,6 +62,7 @@ open class ReaderPage(
             originalStream = value
             chapterVisibility.updateAndGet { ChapterVisibility(revision = it.revision + 1) }
             displayDimensions = null
+            preparedCleanHash = null
             hidden = false
             matchedRevision = -1L
             webtoonReady.set(null)
@@ -68,9 +77,9 @@ open class ReaderPage(
     internal var displayDimensions: Pair<Int, Int>? = null
 
     /** The editor already knows this exact page's committed choice; no matcher lock is needed. */
-    internal fun applyRuleVisibility(isHidden: Boolean) {
+    internal fun applyRuleVisibility(isHidden: Boolean, revision: Long = ReaderImageRules.revision.value) {
         originalPage.hidden = isHidden
-        originalPage.matchedRevision = ReaderImageRules.revision.value
+        originalPage.matchedRevision = revision
     }
 
     @Volatile

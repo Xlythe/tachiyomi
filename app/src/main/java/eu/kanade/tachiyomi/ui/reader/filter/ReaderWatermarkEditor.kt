@@ -70,8 +70,8 @@ internal class ReaderWatermarkTrace(start: ImagePoint, private val spacing: Doub
     fun enclosedBounds(end: ImagePoint): ImageBounds? {
         val width = bounds.right - bounds.left
         val height = bounds.bottom - bounds.top
-        if (points.size < 4 || width < spacing * 3 || height < spacing * 3 ||
-            points.first().distanceTo(end) > hypot(width, height) * 0.25
+        if (points.size < 4 || width < spacing * 2 || height < spacing * 2 ||
+            points.first().distanceTo(end) > hypot(width, height) * 0.55
         ) {
             return null
         }
@@ -84,7 +84,7 @@ internal class ReaderWatermarkTrace(start: ImagePoint, private val spacing: Doub
         }
         val last = points.last()
         area += (last.x - origin.x) * (end.y - origin.y) - (last.y - origin.y) * (end.x - origin.x)
-        return bounds.takeIf { abs(area) >= width * height * 0.6 }
+        return bounds.takeIf { abs(area) >= width * height * 0.4 }
     }
 }
 

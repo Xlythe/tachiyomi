@@ -221,7 +221,35 @@ internal class ReaderImageMask(
         }
     }
 
+    fun creditOutline(): List<ImagePoint>? {
+        if (width !in 600..1000 || height !in 32..3200) return null
+        val options = BitmapFactory.Options().apply { inSampleSize = 2 }
+        val sample = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
+        try {
+            val pixels = IntArray(sample.width * sample.height)
+            sample.getPixels(pixels, 0, sample.width, 0, 0, sample.width, sample.height)
+            return ReaderCreditMark.find(pixels, sample.width, sample.height)?.map {
+                ImagePoint(it.x.coerceAtMost(width.toDouble()), it.y.coerceAtMost(height.toDouble()))
+            }
+        } finally {
+            sample.recycle()
+        }
+    }
+
     fun snapWatermark(area: Rect, outline: List<ImagePoint>): List<ImagePoint>? {
+        creditOutline()?.let { mark ->
+            val box = watermarkBounds(mark)
+            val overlap = Rect(box.left.toInt(), box.top.toInt(), box.right.toInt(), box.bottom.toInt())
+            if (overlap.intersect(area)) {
+                val mask = watermarkPolygon(
+                    overlap.width(), overlap.height(),
+                    outline.map { ImagePoint(it.x - overlap.left, it.y - overlap.top) },
+                )
+                val covered = mask.count { it }
+                val markArea = (box.right - box.left) * (box.bottom - box.top)
+                if (covered >= markArea * 0.3 && covered >= area.width() * area.height() * 0.08) return mark
+            }
+        }
         val regional = decoder ?: return null
         val margin = (minOf(area.width(), area.height()) / 7).coerceIn(2, 36)
         val patch = Rect(
@@ -264,10 +292,13 @@ internal class ReaderImageMask(
                 it.x in (area.left - 0.5)..(area.right + 0.5) && it.y in (area.top - 0.5)..(area.bottom + 0.5)
             },
         )
-        val result = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        // Decode once. Independent WebP region decodes can change pixels outside the selection.
+        val options = BitmapFactory.Options().apply {
+            inMutable = true
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val result = requireNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options))
         try {
-            val canvas = Canvas(result)
-            strips(0, height) { bitmap, row -> canvas.drawBitmap(bitmap, 0f, row.toFloat(), null) }
             val margin = (minOf(area.width(), area.height()) / 8).coerceIn(2, 32)
             val patch = Rect(
                 (area.left - margin).coerceAtLeast(0),

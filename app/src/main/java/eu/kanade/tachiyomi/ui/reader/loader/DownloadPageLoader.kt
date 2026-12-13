@@ -1,10 +1,12 @@
 package eu.kanade.tachiyomi.ui.reader.loader
 
 import android.app.Application
-import android.net.Uri
 import com.hippo.unifile.UniFile
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.source.model.Page
+import eu.kanade.tachiyomi.ui.reader.filter.ReaderDownloadLayout
+import eu.kanade.tachiyomi.ui.reader.filter.ReaderDownloadPrechecks
+import eu.kanade.tachiyomi.ui.reader.filter.ReaderImageRules
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import tachiyomi.core.storage.UniFileTempFileManager
 import uy.kohesive.injekt.injectLazy
@@ -24,12 +26,25 @@ internal class DownloadPageLoader(
 
     override var isLocal: Boolean = true
 
+    private val keys = mutableListOf<String?>()
+    var prepared: List<ReaderDownloadLayout.Page>? = null
+        private set
+    var preparedRevision = -1L
+        private set
+
     override suspend fun getPages(): List<ReaderPage> {
-        return if (chapterPath.isFile) {
-            getPagesFromArchive(chapterPath)
-        } else {
-            getPagesFromDirectory()
+        keys.clear()
+        val archive = chapterPath.isFile
+        val pages = if (archive) getPagesFromArchive(chapterPath) else getPagesFromDirectory()
+        pages.forEach { it.downloaded = true }
+        preparedRevision = ReaderImageRules.revision.value
+        val layout = ReaderDownloadPrechecks.layout(chapterPath.uri.toString(), ReaderImageRules.precheckVersion())
+        val cached = layout.read()
+        prepared = keys.mapNotNull { cached[it] }.takeIf { it.size == pages.size }
+        if (prepared == null && keys.none { it == null }) {
+            ReaderDownloadPrechecks.requestMissingLayout(chapterPath.uri, !archive)
         }
+        return pages
     }
 
     override fun recycle() {
@@ -38,15 +53,17 @@ internal class DownloadPageLoader(
     }
 
     private suspend fun getPagesFromArchive(file: UniFile): List<ReaderPage> {
-        val loader = ZipPageLoader(tempFileManager.createTempFile(file)).also { zipPageLoader = it }
+        val loader = ZipPageLoader(tempFileManager.createTempFile(file)) { keys += it }
+        zipPageLoader = loader
         return loader.getPages()
     }
 
     private fun getPagesFromDirectory(): List<ReaderPage> {
         val pages = downloadManager.buildPageList(chapterPath)
-        return pages.map { page ->
-            ReaderPage(page.index, page.url, page.imageUrl) {
-                context.contentResolver.openInputStream(page.uri ?: Uri.EMPTY)!!
+        return pages.mapIndexed { index, file ->
+            keys += ReaderDownloadLayout.directoryKey(file.name, file.length, file.modified)
+            ReaderPage(index) {
+                requireNotNull(context.contentResolver.openInputStream(file.uri))
             }.apply {
                 status = Page.State.READY
             }

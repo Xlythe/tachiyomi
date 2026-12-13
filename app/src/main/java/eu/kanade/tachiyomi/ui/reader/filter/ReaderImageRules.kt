@@ -64,7 +64,7 @@ object ReaderImageRules {
     private lateinit var fingerprints: ReaderRuleFingerprintCache
     private data class WholePixels(val probe: Int, val probeHash: String, val pixelsHash: String)
     private val wholePixelEvidenceCache = LinkedHashMap<String, WholePixels>(128, 0.75f, true)
-    internal val matcherVersion = "legacy48-strip64-v7-contained-local-edits|${Build.FINGERPRINT}"
+    internal val matcherVersion = "legacy48-strip64-v8-credit-outlines|${Build.FINGERPRINT}"
     private data class CheckedSnapshot(
         val revision: Long,
         val rules: List<JSONObject>,
@@ -412,6 +412,8 @@ object ReaderImageRules {
         onMatch: (Boolean) -> Unit,
         original: () -> InputStream,
         onOriginal: ((ByteArray, String) -> InputStream?)?,
+        downloaded: Boolean = false,
+        preparedCleanHash: String? = null,
     ): InputStream {
         val bytes = original().use { it.readBytes() }
         val digest = hash(bytes)
@@ -431,6 +433,10 @@ object ReaderImageRules {
                     onMatch(true)
                     return ReaderBundledSpam.hiddenPage.inputStream()
                 }
+                if (digest == preparedCleanHash) {
+                    onMatch(false)
+                    return bytes.inputStream()
+                }
                 snapshot = checkedSnapshot()
                 memoryKey = automaticGeneration() + digest
                 val ready = automatic.ready(memoryKey)
@@ -443,6 +449,7 @@ object ReaderImageRules {
                 ReaderCheckedStore.Key(digest, snapshot.corpus, matcherVersion),
                 snapshot.proofs,
             ) ?: listOf(
+                "legacy48-strip64-v7-contained-local-edits",
                 "legacy48-strip64-v3-thin192-v1",
                 "legacy48-strip64-v2-complete",
             ).firstNotNullOfOrNull { old ->
@@ -451,6 +458,19 @@ object ReaderImageRules {
                         ReaderCheckedStore.Key(digest, snapshot.corpus, "$old|${Build.FINGERPRINT}"), snapshot.proofs,
                     ),
                 )
+            }
+            // For a cold or evicted download, resolve this page on the decoder thread before
+            // handing any pixels to the viewer. Never wait on a chapter scan or hold the rules lock.
+            if (downloaded && (disk == null || disk.needsRecheck)) {
+                val outcome = evaluateChecked(bytes, snapshot)
+                if (snapshot.revision != revision.value) return@repeat
+                if (outcome is ReaderCheckedStore.Outcome.Complete) {
+                    val decision = outcome.decision
+                    automatic.remember(memoryKey, ReaderAutomaticMatcher.Result(decision.rendered, decision.hidden))
+                    checkedStore.write(ReaderCheckedStore.Key(digest, snapshot.corpus, matcherVersion), outcome)
+                    onMatch(decision.hidden)
+                    return (decision.rendered ?: bytes).inputStream()
+                }
             }
             synchronized(this) {
                 if (snapshot.revision == revision.value) {
@@ -476,7 +496,9 @@ object ReaderImageRules {
         return bytes.inputStream()
     }
 
-    internal fun precheckVersion(): String = hash((checkedSnapshot().corpus + "|" + matcherVersion).toByteArray())
+    internal fun precheckVersion(): String = hash(
+        ("layout1|" + checkedSnapshot().corpus + "|" + matcherVersion).toByteArray(),
+    )
 
     /** Called only with complete final download bytes; shares in-flight work with the visible reader. */
     suspend fun precheckDownloaded(bytes: ByteArray): Boolean {
@@ -498,6 +520,63 @@ object ReaderImageRules {
         return snapshot.revision == revision.value && checkedStore.read(key, snapshot.proofs)?.needsRecheck == false
     }
 
+    internal suspend fun prepareLayout(bytes: ByteArray, fresh: Boolean): ReaderDownloadLayout.Page? {
+        currentCoroutineContext().ensureActive()
+        val digest = hash(bytes)
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val width = bounds.outWidth
+        val height = bounds.outHeight
+        if (width <= 0 || height <= 0) return null
+        val exact = find(digest)
+        val replacement = exact?.let { File(directory, it.getString("replacementFile")) }
+        val hidden: Boolean
+        var clean = false
+        if (replacement?.isFile == true) {
+            hidden = exact.optBoolean("hide")
+            if (!hidden) BitmapFactory.decodeFile(replacement.path, bounds)
+        } else if (bundled[digest]?.hide == true) {
+            hidden = true
+        } else {
+            val snapshot = checkedSnapshot()
+            val key = ReaderCheckedStore.Key(digest, snapshot.corpus, matcherVersion)
+            val cached = checkedStore.read(key, snapshot.proofs)?.takeUnless { it.needsRecheck }
+            val decision = when {
+                cached != null -> cached.decision
+                fresh -> {
+                    // This runs on the download worker. A busy reader queue must not skip the chapter.
+                    val outcome = evaluateChecked(bytes, snapshot) as? ReaderCheckedStore.Outcome.Complete ?: return null
+                    if (snapshot.revision != revision.value) return null
+                    // The chapter layout itself stores clean verdicts. Only transformed pixels need a separate file.
+                    if (outcome.decision.matched) checkedStore.write(key, outcome)
+                    outcome.decision
+                }
+                else -> {
+                    if (!precheckDownloaded(bytes)) return null
+                    checkedStore.read(key, snapshot.proofs)?.takeUnless { it.needsRecheck }?.decision ?: return null
+                }
+            }
+            hidden = decision.hidden
+            val rendered = decision.rendered
+            clean = rendered == null
+            if (!hidden && rendered != null) BitmapFactory.decodeByteArray(rendered, 0, rendered.size, bounds)
+        }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        return ReaderDownloadLayout.Page(digest, width, height, bounds.outWidth, bounds.outHeight, hidden, clean)
+    }
+
+    private fun creditDecision(image: ReaderImageMask): ReaderCheckedStore.Outcome {
+        val outline = image.creditOutline() ?: return ReaderCheckedStore.Outcome.Complete(ReaderCheckedStore.Decision())
+        val box = watermarkBounds(outline)
+        val area = Rect(box.left.toInt(), box.top.toInt(), box.right.toInt(), box.bottom.toInt())
+        val rendered = image.renderWatermark(area, outline = outline)
+        if (rendered.size > 16 * 1024 * 1024) return ReaderCheckedStore.Outcome.Incomplete
+        return ReaderCheckedStore.Outcome.Complete(
+            ReaderCheckedStore.Decision(rendered = rendered),
+            mapOf(bundled.version to bundled.version),
+        )
+    }
+
     private fun evaluateChecked(bytes: ByteArray, snapshot: CheckedSnapshot): ReaderCheckedStore.Outcome = try {
         val digest = hash(bytes)
         val reviewed = bundled[digest]
@@ -513,7 +592,7 @@ object ReaderImageRules {
                 while (maxOf(bounds.outWidth, bounds.outHeight) / inSampleSize > 1024) inSampleSize *= 2
             }
             requireNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)).recycle()
-            ReaderCheckedStore.Outcome.Complete(ReaderCheckedStore.Decision())
+            ReaderImageMask(bytes).use { image -> creditDecision(image) }
         } else {
             ReaderImageMask(bytes).use { image ->
                 require(image.canDecodeRegions || image.width.toLong() * image.height <= 4_000_000) {
@@ -524,7 +603,7 @@ object ReaderImageRules {
                 if (!evaluated.complete) {
                     ReaderCheckedStore.Outcome.Incomplete
                 } else if (evaluated.matches.isEmpty()) {
-                    ReaderCheckedStore.Outcome.Complete(ReaderCheckedStore.Decision())
+                    creditDecision(image)
                 } else {
                     val bands = ReaderImageSignature.merge(
                         evaluated.matches.map {

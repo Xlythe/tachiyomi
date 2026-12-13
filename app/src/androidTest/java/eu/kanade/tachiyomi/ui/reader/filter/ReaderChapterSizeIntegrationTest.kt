@@ -81,6 +81,22 @@ class ReaderChapterSizeIntegrationTest {
         } finally { fixture.close() }
     }
 
+    @Test fun precheckedChapterExcludesOddSizesBeforeTheFirstStream() {
+        val fixture = Fixture(start = false)
+        try {
+            val layout = fixture.bytes.mapIndexed { index, bytes ->
+                val width = if (index == 3) 1532 else 720
+                val height = if (index == 3) 1024 else 1500
+                ReaderDownloadLayout.Page(ReaderImageRules.hash(bytes), width, height, width, height, false, true)
+            }
+            assertTrue(fixture.review.prepare(layout, ReaderImageRules.revision.value))
+            assertEquals(listOf(3), fixture.pages.filter { it.isHidden }.map { it.index })
+            assertEquals(720 to 1500, fixture.pages[0].displayDimensions)
+        } finally {
+            fixture.close()
+        }
+    }
+
     @Test fun downloadedHeaderEvidenceExcludesWithoutChangingOriginalPagesOrIndices() {
         val fixture = Fixture()
         try {

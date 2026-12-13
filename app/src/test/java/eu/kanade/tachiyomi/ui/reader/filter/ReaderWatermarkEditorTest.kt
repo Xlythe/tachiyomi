@@ -87,6 +87,18 @@ class ReaderWatermarkEditorTest {
     }
 
     @Test
+    fun acceptsAnAlmostClosedLoopOnFirstLift() {
+        val trace = ReaderWatermarkTrace(ImagePoint(0.0, 10.0), 1.0)
+        trace.append(ImagePoint(4.0, 2.0))
+        trace.append(ImagePoint(20.0, 0.0))
+        trace.append(ImagePoint(28.0, 8.0))
+        trace.append(ImagePoint(24.0, 16.0))
+        val end = ImagePoint(11.0, 18.0)
+        trace.append(end)
+        assertEquals(ImageBounds(0.0, 0.0, 28.0, 18.0), trace.enclosedBounds(end))
+    }
+
+    @Test
     fun anOpenDragOrRetracedLineDoesNotBecomeALoop() {
         val start = ImagePoint(10.0, 20.0)
         val trace = ReaderWatermarkTrace(start, 1.0)
