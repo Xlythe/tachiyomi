@@ -194,7 +194,11 @@ class ReaderWatermarkDialogTest {
             (x - 5..x + 5).any { px ->
                 (y - 5..y + 5).any { py ->
                     px in 0 until pixels.width && py in 0 until pixels.height && pixels[px, py].let {
-                        it.red > 0.9f && it.green > 0.9f && it.blue > 0.9f
+                        // The core is 65% white over a vivid palette colour. Unlike an
+                        // additive stroke it should retain its tint over the dark test image.
+                        minOf(it.red, it.green, it.blue) >= 0.64f &&
+                            maxOf(it.red, it.green, it.blue) > 0.94f &&
+                            minOf(it.red, it.green, it.blue) < 0.90f
                     }
                 }
             },
