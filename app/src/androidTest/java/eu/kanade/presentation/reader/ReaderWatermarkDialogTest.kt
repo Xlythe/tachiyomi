@@ -237,6 +237,24 @@ class ReaderWatermarkDialogTest {
         compose.onNodeWithText("Apply").assertIsNotEnabled()
     }
 
+    @Test fun overshootingAClosedLoopKeepsTheSelectionOnFirstLift() {
+        start()
+        zoom3()
+        val loop = listOf(
+            point(380, 1900), point(356, 1830), point(300, 1800), point(244, 1830),
+            point(220, 1900), point(244, 1970), point(300, 2000), point(356, 1970), point(380, 1900),
+        )
+        mask().performTouchInput {
+            down(loop.first())
+            loop.drop(1).forEach { moveTo(it, 16) }
+            moveTo(point(235, 1870), 16)
+            up()
+        }
+        compose.waitForIdle()
+        assertArea()
+        assertTrue(description().startsWith("Outline"))
+    }
+
     @Test fun freehandLoopSettlesOnTheEnclosedSourcePixels() {
         start()
         zoom3()

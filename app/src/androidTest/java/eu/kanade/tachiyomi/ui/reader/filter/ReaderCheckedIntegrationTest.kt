@@ -154,6 +154,55 @@ class ReaderCheckedIntegrationTest {
         }
     }
 
+    @Test fun downloadedStoryStreamsUnderColdCachePressure() {
+        // Exercise full-size pages with active templates. Keep encoding out of the timings.
+        repeat(3) { saveWhole(fixture(40 + it)) }
+        val bitmap = Bitmap.createBitmap(720, 1600, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(bitmap)
+        canvas.drawColor(android.graphics.Color.WHITE)
+        val paint = android.graphics.Paint().apply { strokeWidth = 5f }
+        repeat(180) { row ->
+            paint.color = android.graphics.Color.rgb(row, 120, 255 - row)
+            canvas.drawLine(0f, row * 8f, 720f, row * 9f, paint)
+        }
+        val encoded = ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            .toByteArray()
+        bitmap.recycle()
+        val samples = List(12) { index ->
+            val bytes = variant(encoded, "story-$index")
+            val page = ReaderPage(index, stream = { bytes.inputStream() }).apply { downloaded = true }
+            val start = SystemClock.elapsedRealtimeNanos()
+            val result = page.stream!!.invoke().use { it.readBytes() }
+            val elapsed = (SystemClock.elapsedRealtimeNanos() - start) / 1_000_000
+            assertFalse(page.isHidden)
+            assertArrayEquals(bytes, result)
+            elapsed
+        }.sorted()
+        android.util.Log.i("ReaderLatency", "Cold 720x1600 story streams in ms: $samples")
+    }
+
+    @Test fun aColdDownloadDoesNotWriteCacheFilesOnTheDisplayThread() {
+        assumeTrue(android.os.Build.VERSION.SDK_INT >= 28)
+        val bytes = variant(fixture(37), "cold-story")
+        val page = ReaderPage(0, stream = { bytes.inputStream() }).apply { downloaded = true }
+        val writes = java.util.concurrent.atomic.AtomicInteger()
+        val previous = android.os.StrictMode.getThreadPolicy()
+        val policy = android.os.StrictMode.ThreadPolicy.Builder()
+            .detectDiskWrites()
+            .penaltyListener({ it.run() }) { writes.incrementAndGet() }
+            .build()
+        val start = SystemClock.elapsedRealtime()
+        try {
+            android.os.StrictMode.setThreadPolicy(policy)
+            page.stream!!.invoke().use { assertArrayEquals(bytes, it.readBytes()) }
+        } finally {
+            android.os.StrictMode.setThreadPolicy(previous)
+        }
+        android.util.Log.i("ReaderLatency", "Cold download stream in ${SystemClock.elapsedRealtime() - start} ms")
+        assertEquals(0, writes.get())
+        await("Background comparison must still finish") { stored(ReaderImageRules.hash(bytes)) }
+    }
+
     @Test fun coldDownloadResolvesInferredSpamBeforeReturningItsFirstStream() {
         val original = fixture(23)
         saveWhole(original)

@@ -316,7 +316,7 @@ internal object ReaderDownloadPrechecks {
     private fun eligible(name: String): Boolean = !name.endsWith(".tmp", true) &&
         name.substringAfterLast('.', "").lowercase() in setOf("jpg", "jpeg", "png", "webp", "gif", "avif", "jxl")
 
-    private fun boundedBytes(input: InputStream): ByteArray? {
+    internal fun boundedBytes(input: InputStream): ByteArray? {
         val result = ByteArrayOutputStream()
         val buffer = ByteArray(8192)
         while (true) {

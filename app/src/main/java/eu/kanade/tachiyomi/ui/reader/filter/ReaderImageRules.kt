@@ -71,6 +71,8 @@ object ReaderImageRules {
         val proofs: Map<String, String>,
         val corpus: String,
     ) {
+        val smallHides = rules.filter { it.optBoolean("hide") && it.has("smallPixelDigest") }
+            .groupBy({ it.getInt("width") to it.getInt("height") }, { it.getString("smallPixelDigest") })
         val fingerprintKeys by lazy { rules.filterNot { it.has("watermark") }.map(fingerprints::key).toSet() }
     }
     private var checkedSnapshotCache: CheckedSnapshot? = null
@@ -236,6 +238,7 @@ object ReaderImageRules {
                         "maskPixelSha256",
                         "maskAlgorithm",
                         "maskAnchor",
+                        "smallPixelDigest",
                     ).forEach {
                         rule.remove(it)
                     }
@@ -257,6 +260,9 @@ object ReaderImageRules {
                             outline = outline,
                         )
                     } else {
+                        if (rule.getBoolean("hide") && image.width.toLong() * image.height <= 65_536) {
+                            rule.put("smallPixelDigest", image.hashBand(0, image.height))
+                        }
                         if (!rule.getBoolean("hide")) {
                             val probe = image.probeOffset(top, bottom)
                             rule.put("maskProbeOffset", probe)
@@ -369,6 +375,9 @@ object ReaderImageRules {
         // Build the replacement before publishing the rule, so a failed crop cannot hide a page.
         val rendered = ReaderImageMask(bytes).use { image ->
             if (watermark != null) return@use image.renderWatermark(watermark, outline = watermarkOutline)
+            if (hide && image.width.toLong() * image.height <= 65_536) {
+                rule.put("smallPixelDigest", image.hashBand(0, image.height))
+            }
             if (!hide) {
                 val probe = image.probeOffset(top, bottom)
                 rule.put("maskProbeOffset", probe)
@@ -459,18 +468,13 @@ object ReaderImageRules {
                     ),
                 )
             }
-            // For a cold or evicted download, resolve this page on the decoder thread before
-            // handing any pixels to the viewer. Never wait on a chapter scan or hold the rules lock.
-            if (downloaded && (disk == null || disk.needsRecheck)) {
-                val outcome = evaluateChecked(bytes, snapshot)
-                if (snapshot.revision != revision.value) return@repeat
-                if (outcome is ReaderCheckedStore.Outcome.Complete) {
-                    val decision = outcome.decision
-                    automatic.remember(memoryKey, ReaderAutomaticMatcher.Result(decision.rendered, decision.hidden))
-                    checkedStore.write(ReaderCheckedStore.Key(digest, snapshot.corpus, matcherVersion), outcome)
-                    onMatch(decision.hidden)
-                    return (decision.rendered ?: bytes).inputStream()
-                }
+            // Never run the full matcher or its disk writer on a viewer thread. A small
+            // exact duplicate can be resolved with a single bounded pixel digest.
+            if (downloaded && disk == null && snapshot.smallHides.isNotEmpty() &&
+                smallDuplicate(bytes, snapshot.smallHides) && snapshot.revision == revision.value
+            ) {
+                onMatch(true)
+                return ReaderBundledSpam.hiddenPage.inputStream()
             }
             synchronized(this) {
                 if (snapshot.revision == revision.value) {
@@ -485,7 +489,7 @@ object ReaderImageRules {
                         return (result.rendered ?: bytes).inputStream()
                     }
                     onMatch(false)
-                    if (bundled[digest] != null || snapshot.rules.any { !it.has("watermark") }) {
+                    if (downloaded || bundled[digest] != null || snapshot.rules.any { !it.has("watermark") }) {
                         automatic.enqueue(memoryKey, bytes)
                     }
                     return bytes.inputStream()
@@ -494,6 +498,16 @@ object ReaderImageRules {
         }
         // Rapid concurrent edits are unknown, never a persisted clean verdict.
         return bytes.inputStream()
+    }
+
+    private fun smallDuplicate(bytes: ByteArray, hides: Map<Pair<Int, Int>, List<String>>): Boolean {
+        if (bytes.size > 512 * 1024) return false
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth.toLong() * bounds.outHeight !in 1..65_536L) return false
+        val candidates = hides[bounds.outWidth to bounds.outHeight] ?: return false
+        return runCatching { ReaderImageMask(bytes).use { it.hashBand(0, it.height) in candidates } }
+            .getOrDefault(false)
     }
 
     internal fun precheckVersion(): String = hash(

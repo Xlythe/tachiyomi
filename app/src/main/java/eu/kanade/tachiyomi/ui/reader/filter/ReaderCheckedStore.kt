@@ -42,6 +42,10 @@ internal class ReaderCheckedStore(
 
     data class Hit(val decision: Decision, val needsRecheck: Boolean)
     private val writer = Any()
+    // Only the writer owns these files. Reconcile after restart/failure, then account
+    // incrementally instead of sorting thousands of files twice per checked page.
+    private var usedBytes = -1L
+    private var usedEntries = 0
 
     /** No read-side recovery/deletion: concurrent readers cannot remove an unfinished write. */
     fun read(key: Key, currentProofs: Map<String, String>): Hit? {
@@ -98,7 +102,7 @@ internal class ReaderCheckedStore(
             runCatching {
                 check(directory.isDirectory || directory.mkdirs())
                 // Recover bounded disposable storage before a low-space early return or another allocation.
-                pruneLocked()
+                if (usedBytes < 0) pruneLocked()
                 if (availableBytes() < (result.rendered?.size ?: 0) + 16L * 1024 * 1024) return@runCatching false
                 val target = File(directory, "${key.fileToken()}.checked")
                 val backup = File(directory, "${target.name}.bak")
@@ -124,6 +128,8 @@ internal class ReaderCheckedStore(
                     raw.fd.sync()
                 }
                 if (requireNotNull(temporary).length() > byteLimit) return@runCatching false
+                val previousSize = target.length() + backup.length()
+                val existed = target.exists() || backup.exists()
                 if (target.exists()) {
                     if (backup.exists() && !backup.delete()) return@runCatching false
                     if (!target.renameTo(backup)) return@runCatching false
@@ -134,32 +140,43 @@ internal class ReaderCheckedStore(
                 }
                 target.setLastModified(clock())
                 backup.delete()
-                pruneLocked()
+                usedBytes += target.length() + backup.length() - previousSize
+                if (!existed) usedEntries++
+                if (usedBytes > byteLimit || usedEntries > entryLimit) pruneLocked(reserve = true)
                 target.isFile
-            }.getOrDefault(false).also { temporary?.delete() }
+            }.getOrDefault(false).also { success ->
+                if (!success) usedBytes = -1
+                temporary?.delete()
+            }
         }
     }
 
-    private fun pruneLocked() {
+    private fun pruneLocked(reserve: Boolean = false) {
+        val targetBytes = if (reserve) byteLimit - byteLimit / 16 else byteLimit
+        val targetEntries = if (reserve) entryLimit - entryLimit / 16 else entryLimit
         val owned = directory.listFiles().orEmpty().filter {
-            it.name.matches(Regex("[0-9a-f]{64}\\.checked(\\.bak)?"))
+            it.name.matches(checkedFile)
         }.groupBy { it.name.substringBefore('.') }.values.sortedBy { group -> group.maxOf { it.lastModified() } }
         var bytes = owned.sumOf { group -> group.sumOf { it.length() } }
         var count = owned.size
         for (group in owned) {
-            if (bytes <= byteLimit && count <= entryLimit) break
+            if (bytes <= targetBytes && count <= targetEntries || count == 1 && bytes <= byteLimit && count <= entryLimit) break
             for (file in group) {
                 val size = file.length()
                 if (file.delete()) bytes -= size
             }
             if (group.none { it.exists() }) count--
         }
+        usedBytes = bytes
+        usedEntries = count
         directory.listFiles().orEmpty().filter {
-            it.name.matches(Regex("[0-9a-f]{64}\\.-?[0-9]+\\.pending"))
+            it.name.matches(pendingFile)
         }.forEach { it.delete() }
     }
 
     companion object {
+        private val checkedFile = Regex("[0-9a-f]{64}\\.checked(\\.bak)?")
+        private val pendingFile = Regex("[0-9a-f]{64}\\.-?[0-9]+\\.pending")
         fun digest(bytes: ByteArray): String {
             val digits = "0123456789abcdef"
             return buildString(64) {

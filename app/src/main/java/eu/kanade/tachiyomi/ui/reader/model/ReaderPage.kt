@@ -48,7 +48,7 @@ open class ReaderPage(
                         val target = originalPage
                         if (target.originalStream !== original) return@openForDisplayWithReview bytes.inputStream()
                         val review = target.chapterReview
-                        if (review?.original(target, bytes, hash, original) == true) {
+                        if (review?.forDisplay(target, bytes, hash, original) == true) {
                             applyRuleVisibility(false)
                             bytes.inputStream()
                         } else {

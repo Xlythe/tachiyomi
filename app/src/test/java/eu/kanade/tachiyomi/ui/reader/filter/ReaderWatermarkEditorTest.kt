@@ -99,6 +99,19 @@ class ReaderWatermarkEditorTest {
     }
 
     @Test
+    fun keepsClosedLoopWhenFingerContinuesPastTheStart() {
+        val start = ImagePoint(10.0, 20.0)
+        val trace = ReaderWatermarkTrace(start, 1.0)
+        trace.append(ImagePoint(40.0, 20.0))
+        trace.append(ImagePoint(40.0, 50.0))
+        trace.append(ImagePoint(10.0, 50.0))
+        trace.append(start)
+        val end = ImagePoint(48.0, 20.0)
+        assertEquals(area, trace.enclosedBounds(end))
+        assertFalse(end in trace.snapshot())
+    }
+
+    @Test
     fun anOpenDragOrRetracedLineDoesNotBecomeALoop() {
         val start = ImagePoint(10.0, 20.0)
         val trace = ReaderWatermarkTrace(start, 1.0)
@@ -183,8 +196,8 @@ class ReaderWatermarkEditorTest {
     @Test
     fun sourceEdgesAndInterpolationLimitsAreExplicitAndQuantizationHappensOnce() {
         val transform = ReaderImageTransform(101, 301, 300.0, 600.0, 24.0, 1.0, ImagePoint(0.0, 0.0))
-        assertEquals(ImagePoint(1.0, 0.0), transform.watermarkPoint(ImagePoint(-100.0, -100.0)))
-        assertEquals(ImagePoint(100.0, 301.0), transform.watermarkPoint(ImagePoint(1000.0, 1000.0)))
+        assertEquals(ImagePoint(0.0, 0.0), transform.watermarkPoint(ImagePoint(-100.0, -100.0)))
+        assertEquals(ImagePoint(101.0, 301.0), transform.watermarkPoint(ImagePoint(1000.0, 1000.0)))
         assertEquals(ImagePixels(10, 21, 40, 51), ImageBounds(10.4, 20.6, 40.4, 50.6).pixels(101, 301))
         assertNull(area.pixels(3, 301))
         assertNull(area.pixels(101, 1))

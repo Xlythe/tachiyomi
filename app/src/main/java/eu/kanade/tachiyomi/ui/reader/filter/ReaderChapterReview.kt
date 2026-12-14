@@ -9,6 +9,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
@@ -163,6 +164,54 @@ internal class ReaderChapterReview(
                 }
             }
         }
+    }
+
+    // Old downloads may be far ahead of the library precheck cursor. Follow the reader,
+    // discarding stale scroll positions and keeping only one extra source in flight.
+    private val lookAhead by lazy {
+        val requests = Channel<Int>(Channel.CONFLATED)
+        scope.launch {
+            var through = -1
+            var previous = -1
+            var version = -1L
+            for (index in requests) {
+                val current = ReaderImageRules.revision.value
+                if (index < previous || current != version) through = -1
+                previous = index
+                version = current
+                for (position in maxOf(index + 1, through + 1)..minOf(index + 4, pages.lastIndex)) {
+                    ensureActive()
+                    val next = pages[position]
+                    if (next.preparedRevision == current && next.preparedCleanHash != null) continue
+                    val source = next.originalStream ?: continue
+                    try {
+                        val data = source().use { ReaderDownloadPrechecks.boundedBytes(it) } ?: continue
+                        if (ReaderImageRules.revision.value != current) break
+                        if (!ReaderImageRules.precheckDownloaded(data)) break
+                        through = position
+                    } catch (error: Exception) {
+                        if (error is CancellationException) throw error
+                        break
+                    }
+                }
+            }
+        }
+        requests
+    }
+
+    fun forDisplay(page: ReaderPage, bytes: ByteArray, hash: String, source: () -> java.io.InputStream): Boolean {
+        if (closed || page.originalStream !== source) return false
+        val current = ReaderImageRules.revision.value
+        if (page.downloaded && page.index < pages.lastIndex &&
+            (page.preparedRevision != current || pages.getOrNull(page.index + 1)?.preparedCleanHash == null)
+        ) {
+            lookAhead.trySend(page.index)
+        }
+        if (page.preparedRevision == current) {
+            val known = synchronized(this) { facts[page.index] }
+            if (known?.hash == hash) return known.choice != null || page.chapterSizeReason != null
+        }
+        return original(page, bytes, hash, source)
     }
 
     /** Called with the same digest already computed by the display path, before any replacement renders. */

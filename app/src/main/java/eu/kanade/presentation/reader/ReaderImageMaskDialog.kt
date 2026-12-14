@@ -1,3 +1,5 @@
+@file:OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+
 package eu.kanade.presentation.reader
 
 import android.graphics.Bitmap
@@ -675,6 +677,10 @@ private fun ReaderImageMaskDialogContent(
                                                     }
                                                 } else {
                                                     event.changes.firstOrNull { it.id == down.id }?.let { change ->
+                                                        // Android batches fast moves, including on the final UP.
+                                                        change.historical.forEach { sample ->
+                                                            trace?.append(sourcePoint(sample.position))
+                                                        }
                                                         end = change.position
                                                         val point = sourcePoint(end)
                                                         trace?.append(point)
@@ -707,11 +713,14 @@ private fun ReaderImageMaskDialogContent(
                                             event.changes.forEach { it.consume() }
                                         } while (event.changes.any { it.pressed })
                                         if (watermarkMode) {
-                                            val enclosed = if (editor.phase == ReaderWatermarkEditor.Phase.DRAWING) {
+                                            val enclosed = if (editor.phase == ReaderWatermarkEditor.Phase.DRAWING ||
+                                                editor.phase == ReaderWatermarkEditor.Phase.PENDING
+                                            ) {
                                                 trace?.enclosedBounds(sourcePoint(end))
                                             } else {
                                                 null
                                             }
+                                            if (enclosed != null) updateEditor(editor.move(true))
                                             missedLoop = editor.phase == ReaderWatermarkEditor.Phase.DRAWING &&
                                                 enclosed == null
                                             val outline = if (enclosed != null) trace?.snapshot() else null

@@ -68,23 +68,53 @@ internal class ReaderWatermarkTrace(start: ImagePoint, private val spacing: Doub
     fun snapshot(): List<ImagePoint> = points.toList()
 
     fun enclosedBounds(end: ImagePoint): ImageBounds? {
-        val width = bounds.right - bounds.left
-        val height = bounds.bottom - bounds.top
-        if (points.size < 4 || width < spacing * 2 || height < spacing * 2 ||
-            points.first().distanceTo(end) > hypot(width, height) * 0.55
-        ) {
-            return null
+        append(end)
+        if (points.size < 4) return null
+        // A finger can cross the starting point and keep moving, or trace the loop twice.
+        // Keep the largest enclosed stroke, trimming the approach and overshoot. Only
+        // compare the bounded, decimated trace on lift, never during pointer movement.
+        var best = 0.0
+        var range: IntRange? = null
+        val whole = (bounds.right - bounds.left) * (bounds.bottom - bounds.top)
+        for (i in 0..points.size - 4) {
+            val origin = points[i]
+            var left = origin.x
+            var right = left
+            var top = origin.y
+            var bottom = top
+            var area = 0.0
+            var length = 0.0
+            for (j in i + 1..points.lastIndex) {
+                val a = points[j - 1]
+                val b = points[j]
+                left = minOf(left, b.x)
+                right = maxOf(right, b.x)
+                top = minOf(top, b.y)
+                bottom = maxOf(bottom, b.y)
+                length += a.distanceTo(b)
+                area += (a.x - origin.x) * (b.y - origin.y) - (a.y - origin.y) * (b.x - origin.x)
+                val w = right - left
+                val h = bottom - top
+                if (j - i < 3 || minOf(w, h) < spacing * 2 || w * h < whole * 0.2 ||
+                    abs(area) < w * h * 0.32
+                ) continue
+                val gap = origin.distanceTo(b)
+                if (gap > length * 0.47) continue
+                // Reward closure without letting a second pass cancel the polygon's interior.
+                val score = minOf(abs(area), w * h * 1.65) / (1 + 4 * gap / length)
+                if (score > best) {
+                    best = score
+                    range = i..j
+                }
+                if (gap <= spacing && w * h >= whole * 0.5) break
+            }
         }
-        val origin = points.first()
-        var area = 0.0
-        for (i in 1 until points.lastIndex) {
-            val a = points[i]
-            val b = points[i + 1]
-            area += (a.x - origin.x) * (b.y - origin.y) - (a.y - origin.y) * (b.x - origin.x)
-        }
-        val last = points.last()
-        area += (last.x - origin.x) * (end.y - origin.y) - (last.y - origin.y) * (end.x - origin.x)
-        return bounds.takeIf { abs(area) >= width * height * 0.4 }
+        val loop = range ?: return null
+        points.subList(loop.last + 1, points.size).clear()
+        points.subList(0, loop.first).clear()
+        if (points.size > 3 && points.last() == points.first()) points.removeAt(points.lastIndex)
+        bounds = watermarkBounds(points)
+        return bounds
     }
 }
 
@@ -119,7 +149,7 @@ internal class ReaderImageTransform(
 
     fun watermarkPoint(point: ImagePoint): ImagePoint = toSource(point).let {
         ImagePoint(
-            it.x.coerceIn(1.0, (sourceWidth - 1).coerceAtLeast(1).toDouble()),
+            it.x.coerceIn(0.0, sourceWidth.toDouble()),
             it.y.coerceIn(0.0, sourceHeight.toDouble()),
         )
     }

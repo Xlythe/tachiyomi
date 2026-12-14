@@ -102,7 +102,7 @@ internal class ReaderImageMask(
             packed.asIntBuffer().put(pixels)
             digest.update(packed.array())
         }
-        return digest.digest().joinToString("") { "%02x".format(it) }
+        return digest.digest().toHexString()
     }
 
     /** Prefer a detailed row over blank margins for the cheap exact-match prefilter. */
@@ -247,7 +247,10 @@ internal class ReaderImageMask(
                 )
                 val covered = mask.count { it }
                 val markArea = (box.right - box.left) * (box.bottom - box.top)
-                if (covered >= markArea * 0.3 && covered >= area.width() * area.height() * 0.08) return mark
+                val selectionArea = area.width() * area.height()
+                if (covered >= markArea * 0.55 ||
+                    covered >= markArea * 0.2 && covered >= selectionArea * 0.08
+                ) return mark
             }
         }
         val regional = decoder ?: return null
@@ -268,14 +271,20 @@ internal class ReaderImageMask(
             sample.getPixels(pixels, 0, sample.width, 0, 0, sample.width, sample.height)
             val sx = patch.width().toDouble() / sample.width
             val sy = patch.height().toDouble() / sample.height
-            return ReaderWatermarkSnap.find(
-                pixels,
-                sample.width,
-                sample.height,
-                outline.map { ImagePoint((it.x - patch.left) / sx, (it.y - patch.top) / sy) },
+            val lasso = outline.map { ImagePoint((it.x - patch.left) / sx, (it.y - patch.top) / sy) }
+            fun detect(loop: List<ImagePoint>) = ReaderWatermarkSnap.find(
+                pixels, sample.width, sample.height, loop,
                 atLeftEdge = patch.left == 0,
                 atRightEdge = patch.right == width,
-            )?.map { ImagePoint(it.x * sx + patch.left, it.y * sy + patch.top) }
+            )
+            // A tight circle can intersect the lettering. Retry with a little background
+            // on the same decoded patch, keeping the original trace as the manual fallback.
+            val snapped = detect(lasso) ?: run {
+                val cx = (area.exactCenterX() - patch.left) / sx
+                val cy = (area.exactCenterY() - patch.top) / sy
+                detect(lasso.map { ImagePoint(cx + (it.x - cx) * 1.18, cy + (it.y - cy) * 1.18) })
+            }
+            return snapped?.map { ImagePoint(it.x * sx + patch.left, it.y * sy + patch.top) }
         } finally {
             sample.recycle()
         }
